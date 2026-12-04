@@ -13,6 +13,13 @@ export type ExpresswayOption = {
   district: string[] | null;
 };
 
+/** 行政区划下拉选项（市级） */
+export type DistrictOption = {
+  code: string;
+  full_name: string | null;
+  name: string | null;
+};
+
 export type RoutePoint = [number, number];
 
 export type GeometryCreateDialogProps = {
@@ -105,4 +112,60 @@ export type SectionCreateInput = {
   sectionType: string;
   entranceRampStatus: number;
   exitRampStatus: number;
+};
+
+/** 收费站列表行：一个收费站关联多条高速时会拆成多行（按高速分组展示） */
+export type TollStationRow = {
+  rowKey: string;
+  id: string;
+  name: string | null;
+  short_name: string | null;
+  station_type: string | null;
+  charge_mode: string | null;
+  district: string | null;
+  open_status: number | null;
+  operator: string | null;
+  lng: number | null;
+  lat: number | null;
+  /** 三类几何是否已设置（expressway_toll_station_geometry.type 1/2/3） */
+  has_center_geometry: boolean;
+  has_down_geometry: boolean;
+  has_up_geometry: boolean;
+  /** 按高速分组时该行对应的高速；未关联高速时为 null */
+  expressway_id: string | null;
+  expressway_number: string | null;
+  expressway_name: string | null;
+  /** 该收费站在所属高速上的桩号，未关联时为 null */
+  stake_km: number | null;
+  is_primary: number | null;
+};
+
+/** 新建收费站输入：基础信息 + 可选的所属高速关联 */
+export type TollStationCreateInput = {
+  name: string;
+  shortName: string | null;
+  stationType: string | null;
+  chargeMode: string | null;
+  openStatus: number;
+  operator: string | null;
+  district: string | null;
+  /** 选填：所选高速，填写后同步写入 expressway_toll_station_road */
+  expresswayId?: string | null;
+  stakeKm?: number | null;
+  isPrimary?: number | null;
+};
+
+export type TollStationUpdateInput = {
+  id: string;
+  name: string;
+  shortName: string | null;
+  stationType: string | null;
+  chargeMode: string | null;
+  openStatus: number;
+  operator: string | null;
+  district: string | null;
+  /** 编辑分组行时同步更新该高速关联上的桩号与主线标记；无关联时不传 */
+  expresswayId?: string | null;
+  stakeKm?: number | null;
+  isPrimary?: number | null;
 };

@@ -1,6 +1,7 @@
 import { createClient } from "@/lib/supabase/client";
 import type {
   CreateInterchangeGeometryInput,
+  DistrictOption,
   ExpresswayNodeKind,
   ExpresswayNodeOption,
   ExpresswayOption,
@@ -10,6 +11,9 @@ import type {
   SectionCreateInput,
   SectionRow,
   SectionUpdateInput,
+  TollStationCreateInput,
+  TollStationRow,
+  TollStationUpdateInput,
 } from "@/types/expressway";
 
 /** 只返回该互通关联的高速，供新建匝道几何时选择线路 */
@@ -234,6 +238,21 @@ export async function fetchJiangsuSectionRows(): Promise<SectionRow[]> {
     }
   }
 
+  // 同一高速分组内：上行在前、下行在后，未标注方向的排最后；同方向按起终点名稳定排序
+  const directionOrder = (direction: string | null): number => {
+    if (direction === "UP") return 0;
+    if (direction === "DOWN") return 1;
+    return 2;
+  };
+
+  result.sort(
+    (a, b) =>
+      a.expressway_id.localeCompare(b.expressway_id) ||
+      directionOrder(a.direction) - directionOrder(b.direction) ||
+      (a.start_location ?? "").localeCompare(b.start_location ?? "", "zh") ||
+      (a.end_location ?? "").localeCompare(b.end_location ?? "", "zh"),
+  );
+
   return result;
 }
 
@@ -419,13 +438,13 @@ function toStakeKm(value: number | string | null): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-/** 江苏高速下拉选项，供新增路段选择归属 */
+/** 江苏高速下拉选项，供新增路段 / 收费站选择归属；按排序字段 order_code 排列 */
 export async function fetchJiangsuExpresswayOptions(): Promise<ExpresswayOption[]> {
   const { data, error } = await createClient()
     .from("expressway")
     .select("id, number, name, abbreviated_name, district")
     .contains("district", [JIANGSU_CODE])
-    .order("number", { ascending: true });
+    .order("order_code", { ascending: true });
 
   if (error) throw error;
 
@@ -483,5 +502,288 @@ export async function createSection({
   if (linkError) {
     await supabase.from("expressway_section").delete().eq("id", id);
     throw linkError;
+  }
+}
+
+const TOLL_STATION_FETCH_PAGE_SIZE = 1000;
+
+type TollStationQueryRow = {
+  id: string;
+  name: string | null;
+  short_name: string | null;
+  station_type: string | null;
+  charge_mode: string | null;
+  district: string | null;
+  open_status: number | null;
+  operator: string | null;
+};
+
+type TollStationLink = {
+  expressway_id: string;
+  stake_km: number | null;
+  is_primary: number | null;
+};
+
+type TollStationPoint = {
+  lng: number | null;
+  lat: number | null;
+};
+
+/** 江苏收费站列表：按高速分组展开成扁平行，一个收费站关联多条高速时拆成多行 */
+export async function fetchJiangsuTollStationRows(): Promise<TollStationRow[]> {
+  const supabase = createClient();
+
+  // 1. 江苏高速元数据 + 收费站几何（type=1 取坐标；type 2/3 只取存在性），互不依赖，并发拉取
+  const [
+    { data: expressways, error: expresswayError },
+    { data: geometries, error: geometryError },
+    { data: lineGeometries, error: lineGeometryError },
+  ] = await Promise.all([
+    supabase.from("expressway").select("id, number, name").contains("district", [JIANGSU_CODE]),
+    supabase.from("expressway_toll_station_geometry").select("toll_station_id, geometry").eq("type", 1),
+    supabase.from("expressway_toll_station_geometry").select("toll_station_id, type").in("type", [2, 3]),
+  ]);
+
+  if (expresswayError) throw expresswayError;
+  if (geometryError) throw geometryError;
+  if (lineGeometryError) throw lineGeometryError;
+
+  // 线段几何（2=下行广场段 / 3=上行广场段）是否已设置
+  const lineTypesByStation = new Map<string, Set<number>>();
+  for (const geom of (lineGeometries ?? []) as { toll_station_id: string; type: number }[]) {
+    const set = lineTypesByStation.get(geom.toll_station_id) ?? new Set<number>();
+    set.add(geom.type);
+    lineTypesByStation.set(geom.toll_station_id, set);
+  }
+
+  const expresswayList = (expressways ?? []) as { id: string; number: string | null; name: string | null }[];
+  const meta = new Map(expresswayList.map((item) => [item.id, { number: item.number, name: item.name }]));
+
+  // 点几何：每个收费站 type=1 只允许一条（有唯一索引），直接取 coordinates 解析
+  const pointsByStation = new Map<string, TollStationPoint>();
+  for (const geom of (geometries ?? []) as {
+    toll_station_id: string;
+    geometry: { coordinates?: [number, number] } | null;
+  }[]) {
+    const coordinates = geom.geometry?.coordinates;
+    pointsByStation.set(geom.toll_station_id, {
+      lng: Array.isArray(coordinates) && coordinates.length >= 2 ? coordinates[0] : null,
+      lat: Array.isArray(coordinates) && coordinates.length >= 2 ? coordinates[1] : null,
+    });
+  }
+
+  // 2. 收费站 → 江苏高速 的关联（只取关联到江苏高速的链接）
+  const linksByStation = new Map<string, TollStationLink[]>();
+
+  if (expresswayList.length > 0) {
+    const { data: links, error: linkError } = await supabase
+      .from("expressway_toll_station_road")
+      .select("station_id, expressway_id, stake_km, is_primary")
+      .in(
+        "expressway_id",
+        expresswayList.map((item) => item.id),
+      );
+
+    if (linkError) throw linkError;
+
+    for (const link of (links ?? []) as {
+      station_id: string;
+      expressway_id: string;
+      stake_km: number | string | null;
+      is_primary: number | null;
+    }[]) {
+      const list = linksByStation.get(link.station_id) ?? [];
+      list.push({
+        expressway_id: link.expressway_id,
+        stake_km: toStakeKm(link.stake_km),
+        is_primary: link.is_primary,
+      });
+      linksByStation.set(link.station_id, list);
+    }
+  }
+
+  // 3. 江苏收费站（district 32 开头），分页拉全
+  const stations: TollStationQueryRow[] = [];
+  let from = 0;
+  let done = false;
+
+  while (!done) {
+    const { data, error } = await supabase
+      .from("expressway_toll_station")
+      .select("id, name, short_name, station_type, charge_mode, district, open_status, operator")
+      .like("district", `${JIANGSU_PREFIX}%`)
+      .order("name", { ascending: true, nullsFirst: false })
+      .range(from, from + TOLL_STATION_FETCH_PAGE_SIZE - 1);
+
+    if (error) throw error;
+
+    const batch = (data ?? []) as TollStationQueryRow[];
+    stations.push(...batch);
+    done = batch.length < TOLL_STATION_FETCH_PAGE_SIZE;
+    from += TOLL_STATION_FETCH_PAGE_SIZE;
+  }
+
+  // 4. 展开成扁平行：关联 N 条高速 → N 行；未关联 → 1 行（expressway 为空，归入"未关联"组）
+  const result: TollStationRow[] = [];
+
+  for (const station of stations) {
+    const point = pointsByStation.get(station.id);
+    const lng = point?.lng ?? null;
+    const lat = point?.lat ?? null;
+    const links = linksByStation.get(station.id);
+    const lineTypes = lineTypesByStation.get(station.id) ?? new Set<number>();
+    const hasCenter = pointsByStation.has(station.id) && lng !== null && lat !== null;
+    const hasDown = lineTypes.has(2);
+    const hasUp = lineTypes.has(3);
+
+    if (!links || links.length === 0) {
+      result.push({
+        rowKey: station.id,
+        id: station.id,
+        name: station.name,
+        short_name: station.short_name,
+        station_type: station.station_type,
+        charge_mode: station.charge_mode,
+        district: station.district,
+        open_status: station.open_status,
+        operator: station.operator,
+        lng,
+        lat,
+        has_center_geometry: hasCenter,
+        has_down_geometry: hasDown,
+        has_up_geometry: hasUp,
+        expressway_id: null,
+        expressway_number: null,
+        expressway_name: null,
+        stake_km: null,
+        is_primary: null,
+      });
+      continue;
+    }
+
+    for (const link of links) {
+      const expressway = meta.get(link.expressway_id);
+      result.push({
+        rowKey: `${station.id}:${link.expressway_id}`,
+        id: station.id,
+        name: station.name,
+        short_name: station.short_name,
+        station_type: station.station_type,
+        charge_mode: station.charge_mode,
+        district: station.district,
+        open_status: station.open_status,
+        operator: station.operator,
+        lng,
+        lat,
+        has_center_geometry: hasCenter,
+        has_down_geometry: hasDown,
+        has_up_geometry: hasUp,
+        expressway_id: link.expressway_id,
+        expressway_number: expressway?.number ?? null,
+        expressway_name: expressway?.name ?? null,
+        stake_km: link.stake_km,
+        is_primary: link.is_primary,
+      });
+    }
+  }
+
+  // 与路段列表一致：高速编号 → 桩号 → 名称
+  result.sort((a, b) => {
+    const an = a.expressway_number ?? "\uffff";
+    const bn = b.expressway_number ?? "\uffff";
+    if (an !== bn) return an < bn ? -1 : 1;
+
+    const aid = a.expressway_id ?? "";
+    const bid = b.expressway_id ?? "";
+    if (aid !== bid) return aid < bid ? -1 : 1;
+
+    const as = a.stake_km ?? Number.POSITIVE_INFINITY;
+    const bs = b.stake_km ?? Number.POSITIVE_INFINITY;
+    if (as !== bs) return as - bs;
+
+    return (a.name ?? "").localeCompare(b.name ?? "", "zh-Hans-CN");
+  });
+
+  return result;
+}
+
+/** 江苏市级行政区划下拉选项，供收费站选择行政区代码 */
+export async function fetchJiangsuCityOptions(): Promise<DistrictOption[]> {
+  const { data, error } = await createClient()
+    .from("district")
+    .select("code, full_name, name")
+    .like("code", "32%")
+    .eq("level", "city")
+    .order("code", { ascending: true });
+
+  if (error) throw error;
+
+  return (data ?? []) as DistrictOption[];
+}
+
+/** 新建收费站：先写收费站本体，再写关联高速；关联失败时回滚，避免留下无主收费站 */
+export async function createTollStation(input: TollStationCreateInput): Promise<void> {
+  const supabase = createClient();
+  const id = crypto.randomUUID();
+
+  const { error } = await supabase.from("expressway_toll_station").insert({
+    id,
+    name: input.name,
+    short_name: input.shortName,
+    // not null + check 约束：留空时给默认值（匝道站 / 封闭式）
+    station_type: input.stationType ?? "ramp",
+    charge_mode: input.chargeMode ?? "closed",
+    district: input.district,
+    open_status: input.openStatus,
+    operator: input.operator,
+  });
+
+  if (error) throw error;
+
+  if (input.expresswayId) {
+    const { error: linkError } = await supabase.from("expressway_toll_station_road").insert({
+      station_id: id,
+      expressway_id: input.expresswayId,
+      stake_km: input.stakeKm ?? null,
+      is_primary: input.isPrimary ?? 1,
+    });
+
+    if (linkError) {
+      await supabase.from("expressway_toll_station").delete().eq("id", id);
+      throw linkError;
+    }
+  }
+}
+
+/** 收费站基础字段编辑；若当前行关联了高速，同步更新该关联上的桩号与主线标记 */
+export async function updateTollStation(input: TollStationUpdateInput): Promise<void> {
+  const supabase = createClient();
+
+  const { data, error } = await supabase
+    .from("expressway_toll_station")
+    .update({
+      name: input.name,
+      short_name: input.shortName,
+      station_type: input.stationType ?? null,
+      charge_mode: input.chargeMode ?? null,
+      open_status: input.openStatus,
+      operator: input.operator ?? null,
+      district: input.district ?? null,
+    })
+    .eq("id", input.id)
+    .select("id")
+    .maybeSingle();
+
+  if (error) throw error;
+  if (!data) throw new Error("收费站不存在或没有编辑权限");
+
+  if (input.expresswayId) {
+    const { error: linkError } = await supabase
+      .from("expressway_toll_station_road")
+      .update({ stake_km: input.stakeKm ?? null, is_primary: input.isPrimary ?? null })
+      .eq("station_id", input.id)
+      .eq("expressway_id", input.expresswayId);
+
+    if (linkError) throw linkError;
   }
 }

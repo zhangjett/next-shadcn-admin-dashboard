@@ -2,7 +2,7 @@
 
 import type { ColumnDef } from "@tanstack/react-table";
 import { cn } from "cn";
-import { Copy, MoreHorizontal, PencilLine } from "lucide-react";
+import { ArrowDown, ArrowUp, Copy, MoreHorizontal, PencilLine } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -23,10 +23,26 @@ const STATUS_TEXT: Record<number, string> = {
 };
 
 function DirectionBadge({ direction }: { direction: string | null }) {
-  if (direction === "UP" || direction === "DOWN") {
+  if (direction === "UP") {
     return (
-      <Badge variant="outline" className="rounded-sm font-mono text-[11px]">
-        {direction === "UP" ? "上行" : "下行"}
+      <Badge
+        variant="outline"
+        className="border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300 rounded-sm font-medium"
+      >
+        <ArrowUp data-icon="inline-start" className="size-3" />
+        上行
+      </Badge>
+    );
+  }
+
+  if (direction === "DOWN") {
+    return (
+      <Badge
+        variant="outline"
+        className="border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300 rounded-sm font-medium"
+      >
+        <ArrowDown data-icon="inline-start" className="size-3" />
+        下行
       </Badge>
     );
   }

@@ -278,6 +278,7 @@ export const sidebarItems: NavGroup[] = [
         subItems: [
           { id: "expressway-interchange", title: "互通", url: "/dashboard/expressway/interchange" },
           { id: "expressway-section", title: "路段", url: "/dashboard/expressway/section" },
+          { id: "expressway-toll-station", title: "收费站", url: "/dashboard/expressway/toll-station" },
           { id: "expressway-network", title: "路网地图", url: "/dashboard/expressway/network" },
         ],
       },

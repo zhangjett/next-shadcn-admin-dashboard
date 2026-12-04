@@ -35,11 +35,18 @@ import { SectionCreateDialog, SectionEditDialog } from "./section-dialogs";
 /** 路段列表固定按所属高速分组 */
 const GROUPING: GroupingState = ["expressway"];
 
-const DIRECTION_FILTERS = [
+type DirectionFilterOption = {
+  value: "all" | "UP" | "DOWN";
+  label: string;
+  /** 方向色点，与列表方向列的徽章配色保持一致 */
+  dot?: string;
+};
+
+const DIRECTION_FILTERS: DirectionFilterOption[] = [
   { value: "all", label: "全部方向" },
-  { value: "UP", label: "上行" },
-  { value: "DOWN", label: "下行" },
-] as const;
+  { value: "UP", label: "上行", dot: "bg-sky-500" },
+  { value: "DOWN", label: "下行", dot: "bg-amber-500" },
+];
 
 const ALL_FILTER = "all";
 
@@ -107,6 +114,8 @@ export function SectionTable() {
   const searchValue = (table.getColumn("search")?.getFilterValue() as string | undefined) ?? "";
   const directionFilter = (table.getColumn("direction")?.getFilterValue() as string | undefined) ?? ALL_FILTER;
   const typeFilter = (table.getColumn("section_type")?.getFilterValue() as string | undefined) ?? ALL_FILTER;
+
+  const activeDirection = DIRECTION_FILTERS.find((item) => item.value === directionFilter) ?? DIRECTION_FILTERS[0];
 
   const rows = table.getRowModel().rows;
   const leafRows = table.getFilteredRowModel().rows;
@@ -236,7 +245,8 @@ export function SectionTable() {
                 )}
               >
                 <ListFilter data-icon="inline-start" />
-                {DIRECTION_FILTERS.find((item) => item.value === directionFilter)?.label ?? "全部方向"}
+                {activeDirection.dot ? <span className={cn("size-2 rounded-full", activeDirection.dot)} /> : null}
+                {activeDirection.label}
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start" className="w-36">
@@ -248,6 +258,7 @@ export function SectionTable() {
               >
                 {DIRECTION_FILTERS.map((item) => (
                   <DropdownMenuRadioItem key={item.value} value={item.value}>
+                    {item.dot ? <span className={cn("size-2 rounded-full", item.dot)} /> : null}
                     {item.label}
                   </DropdownMenuRadioItem>
                 ))}
