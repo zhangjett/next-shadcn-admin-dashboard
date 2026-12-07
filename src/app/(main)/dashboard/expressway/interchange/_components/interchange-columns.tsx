@@ -4,7 +4,7 @@ import Link from "next/link";
 
 import type { ColumnDef } from "@tanstack/react-table";
 import { cn } from "cn";
-import { Copy, MoreHorizontal, Waypoints } from "lucide-react";
+import { Copy, MoreHorizontal, PencilLine, Waypoints } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -21,8 +21,13 @@ import type { DataTableFeatures } from "@/lib/data-table-features";
 import type { InterchangeRow } from "./interchange-table";
 import { InterTypeBadge } from "./interchange-type-badge";
 
+type Props = {
+  onEdit?: (row: InterchangeRow) => void;
+};
+
 export function createInterchangeColumns(
   districtNames: Record<string, string>,
+  { onEdit }: Props = {},
 ): ColumnDef<DataTableFeatures, InterchangeRow>[] {
   return [
     {
@@ -119,6 +124,15 @@ export function createInterchangeColumns(
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-44">
+              <DropdownMenuItem
+                onSelect={() => {
+                  onEdit?.(row.original);
+                }}
+              >
+                <PencilLine />
+                编辑互通
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
               <DropdownMenuItem asChild>
                 <Link href={`/dashboard/expressway/interchange/${row.original.id}/geometry`}>
                   <Waypoints />

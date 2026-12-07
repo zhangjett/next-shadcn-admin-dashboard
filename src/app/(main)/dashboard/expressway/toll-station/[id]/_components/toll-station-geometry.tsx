@@ -167,6 +167,9 @@ export function TollStationGeometry({ stationId }: { stationId: string }) {
         borderWidth: 1,
         borderColor: "#FFFFFF",
         lineCap: "round",
+        // 沿坐标点顺序显示箭头，直观看出广场段的行进方向（起点 → 终点）
+        showArrow: true,
+        arrowOptions: { width: 6, height: 8, space: 40, animSpeed: 0 },
       },
     }),
     [],

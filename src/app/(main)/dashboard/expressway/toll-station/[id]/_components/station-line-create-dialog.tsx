@@ -81,6 +81,9 @@ const POLYLINE_STYLES = {
     borderWidth: 5,
     borderColor: "#FFF",
     lineCap: "round" as const,
+    // 箭头指向起点 → 终点，规划时就能确认方向对不对
+    showArrow: true,
+    arrowOptions: { width: 6, height: 8, space: 40, animSpeed: 0 },
   },
 };
 
@@ -257,7 +260,7 @@ export function StationLineCreateDialog({
             {existingId ? "（覆盖原几何）" : ""}
           </DialogTitle>
           <DialogDescription>
-            先点「选取」再在地图上点选起终点位置，然后「路线规划」生成折线坐标后保存。
+            先点「选取」再在地图上点选起终点位置，然后「路线规划」生成折线坐标后保存。地图上的箭头指向终点，可据此确认方向。
           </DialogDescription>
         </DialogHeader>
 

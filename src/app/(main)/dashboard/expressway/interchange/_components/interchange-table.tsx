@@ -10,7 +10,7 @@ import {
   useTable,
 } from "@tanstack/react-table";
 import { cn } from "cn";
-import { ChevronRight, ListFilter, Search, X } from "lucide-react";
+import { ChevronRight, ListFilter, Plus, Search, X } from "lucide-react";
 import useSWR from "swr";
 
 import { Badge } from "@/components/ui/badge";
@@ -26,17 +26,23 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { dataTableFeatures } from "@/lib/data-table-features";
-import { createClient } from "@/lib/supabase/client";
 
 import { createInterchangeColumns } from "./interchange-columns";
+import {
+  DISTRICT_MAP_KEY_PREFIX,
+  DISTRICT_PREFIX,
+  fetchDistrictNames,
+  fetchInterchangeLinks,
+  fetchInterchanges,
+  INTERCHANGES_KEY,
+  type Interchange,
+  type InterchangeRow,
+  LINKS_KEY,
+  refreshInterchangeCaches,
+  toPlainRow,
+} from "./interchange-data";
+import { InterchangeCreateDialog, InterchangeEditDialog } from "./interchange-dialogs";
 import { InterTypeBadge } from "./interchange-type-badge";
-
-const COLUMNS = "id, node_code, node_name, inter_type, district, lat, lng, crs";
-
-const FETCH_PAGE_SIZE = 1000;
-
-/** 目前只展示江苏（行政区划代码 32 开头）的互通，放开限制把这里改成 null 即可 */
-const DISTRICT_PREFIX: string | null = "32";
 
 const GROUPING_OPTIONS = [
   { value: "none", label: "不分组" },
@@ -47,172 +53,8 @@ const GROUPING_OPTIONS = [
 
 const NUMERIC_COLUMN_IDS = new Set(["stake_km"]);
 
-export type Interchange = {
-  id: string;
-  node_code: string | null;
-  node_name: string | null;
-  inter_type: string | null;
-  district: string | null;
-  lat: number | null;
-  lng: number | null;
-  crs: string | null;
-};
-
-/**
- * 表格行。按高速公路分组时，一个互通会拆成多条（它可能同时属于多条高速），
- * 所以行键必须带上 expressway_id；其余分组方式下行键就是互通 id。
- */
-export type InterchangeRow = Interchange & {
-  rowKey: string;
-  expressway_id: string | null;
-  expressway_label: string | null;
-  expressway_number: string | null;
-  expressway_name: string | null;
-  /** 该互通在所属高速上的桩号，只有按高速公路分组时才有值 */
-  stake_km: number | null;
-};
-
-type ExpresswayLink = {
-  expressway_id: string;
-  number: string | null;
-  label: string;
-  name: string | null;
-  stake_km: number | null;
-};
-
-type InterchangeLinks = {
-  byInterchange: Record<string, ExpresswayLink[]>;
-  /** expressway_id → 头部展示用的编号与名称 */
-  meta: Record<string, { number: string | null; label: string; name: string | null }>;
-};
-
-function toPlainRow(row: Interchange): InterchangeRow {
-  return {
-    ...row,
-    rowKey: row.id,
-    expressway_id: null,
-    expressway_label: null,
-    expressway_number: null,
-    expressway_name: null,
-    stake_km: null,
-  };
-}
-
-/** 分组在客户端做，所以一次性把范围内的数据全拉下来（按 1000 一批翻页兜底） */
-async function fetchInterchanges(): Promise<Interchange[]> {
-  const supabase = createClient();
-  const rows: Interchange[] = [];
-  let from = 0;
-  let done = false;
-
-  while (!done) {
-    let query = supabase.from("expressway_interchange").select(COLUMNS);
-
-    if (DISTRICT_PREFIX) {
-      query = query.like("district", `${DISTRICT_PREFIX}%`);
-    }
-
-    const { data, error } = await query
-      .order("node_name", { ascending: true, nullsFirst: false })
-      .order("id", { ascending: true })
-      .range(from, from + FETCH_PAGE_SIZE - 1);
-
-    if (error) throw error;
-
-    const batch = (data ?? []) as Interchange[];
-    rows.push(...batch);
-    done = batch.length < FETCH_PAGE_SIZE;
-    from += FETCH_PAGE_SIZE;
-  }
-
-  return rows;
-}
-
-/** 互通 ↔ 高速的关联关系，用来按高速公路分组 */
-async function fetchInterchangeLinks(): Promise<InterchangeLinks> {
-  const supabase = createClient();
-  const byInterchange: Record<string, ExpresswayLink[]> = {};
-  const meta: InterchangeLinks["meta"] = {};
-  const pageSize = 1000;
-  let from = 0;
-  let done = false;
-
-  while (!done) {
-    const { data, error } = await supabase
-      .from("expressway_interchange_road")
-      .select("interchange_id, expressway_id, stake_km, expressway:expressway(number, abbreviated_name, name)")
-      .range(from, from + pageSize - 1);
-
-    if (error) throw error;
-
-    const batch = (data ?? []) as unknown as {
-      interchange_id: string;
-      expressway_id: string;
-      stake_km: number | null;
-      expressway: { number: string | null; abbreviated_name: string | null; name: string | null } | null;
-    }[];
-
-    for (const link of batch) {
-      const expressway = link.expressway;
-      const number = expressway?.number ?? null;
-      const label = expressway?.abbreviated_name ?? expressway?.name ?? number ?? "未知高速";
-
-      meta[link.expressway_id] = { number, label, name: expressway?.name ?? null };
-
-      let list = byInterchange[link.interchange_id];
-
-      if (!list) {
-        list = [];
-        byInterchange[link.interchange_id] = list;
-      }
-
-      list.push({
-        expressway_id: link.expressway_id,
-        number,
-        label,
-        name: expressway?.name ?? null,
-        stake_km: link.stake_km,
-      });
-    }
-
-    done = batch.length < pageSize;
-    from += pageSize;
-  }
-
-  for (const list of Object.values(byInterchange)) {
-    list.sort((a, b) => (a.stake_km ?? Number.POSITIVE_INFINITY) - (b.stake_km ?? Number.POSITIVE_INFINITY));
-  }
-
-  return { byInterchange, meta };
-}
-
-/** 行政区代码 → 名称，按 80 个一批查询避免 URL 过长 */
-async function fetchDistrictNames(codes: string[]): Promise<Record<string, string>> {
-  if (codes.length === 0) return {};
-
-  const supabase = createClient();
-  const chunks: string[][] = [];
-
-  for (let index = 0; index < codes.length; index += 80) {
-    chunks.push(codes.slice(index, index + 80));
-  }
-
-  const responses = await Promise.all(
-    chunks.map((chunk) => supabase.from("district").select("code, full_name, name").in("code", chunk)),
-  );
-
-  const names: Record<string, string> = {};
-
-  for (const { data, error } of responses) {
-    if (error) throw error;
-
-    for (const row of data ?? []) {
-      names[row.code as string] = (row.full_name ?? row.name ?? row.code) as string;
-    }
-  }
-
-  return names;
-}
+// 兼容原有 import（columns.tsx 从本文件引用类型）
+export type { Interchange, InterchangeRow } from "./interchange-data";
 
 function ExpresswayGroupLabel({
   expresswayId,
@@ -241,13 +83,19 @@ export function InterchangeTable() {
   const [columnFilters, setColumnFilters] = React.useState<ColumnFiltersState>([]);
   const [grouping, setGrouping] = React.useState<GroupingState>(["expressway"]);
   const [expanded, setExpanded] = React.useState<ExpandedState>({});
+  const [isCreating, setIsCreating] = React.useState(false);
+  const [editing, setEditing] = React.useState<Interchange | null>(null);
+
+  const handleEdit = React.useCallback((row: InterchangeRow) => {
+    setEditing(row);
+  }, []);
 
   const {
     data = [],
     error,
     isLoading,
     isValidating,
-  } = useSWR(["expressway_interchange_all"], fetchInterchanges, {
+  } = useSWR([INTERCHANGES_KEY], fetchInterchanges, {
     revalidateOnFocus: false,
   });
 
@@ -257,16 +105,19 @@ export function InterchangeTable() {
   );
 
   const { data: districtNames } = useSWR(
-    districtCodes.length > 0 ? ["district_map", districtCodes.join(",")] : null,
+    districtCodes.length > 0 ? [DISTRICT_MAP_KEY_PREFIX, districtCodes.join(",")] : null,
     () => fetchDistrictNames(districtCodes),
     { revalidateOnFocus: false },
   );
 
-  const { data: links, isLoading: linksLoading } = useSWR(["expressway_interchange_links"], fetchInterchangeLinks, {
+  const { data: links, isLoading: linksLoading } = useSWR([LINKS_KEY], fetchInterchangeLinks, {
     revalidateOnFocus: false,
   });
 
-  const columns = React.useMemo(() => createInterchangeColumns(districtNames ?? {}), [districtNames]);
+  const columns = React.useMemo(
+    () => createInterchangeColumns(districtNames ?? {}, { onEdit: handleEdit }),
+    [districtNames, handleEdit],
+  );
 
   const groupBy = grouping[0] ?? "none";
 
@@ -518,12 +369,18 @@ export function InterchangeTable() {
             </Button>
           ) : null}
         </div>
-        <div className="text-muted-foreground flex items-center gap-1.5 text-sm">
-          {isValidating && !isLoading && <Spinner className="size-3.5" />}
-          <span>
-            共 {uniqueCount} 个互通
-            {isExpresswayGrouping ? ` · ${linkCount} 条线路关联` : ""}
-          </span>
+        <div className="flex items-center justify-between gap-2 lg:justify-end">
+          <div className="text-muted-foreground flex items-center gap-1.5 text-sm">
+            {isValidating && !isLoading && <Spinner className="size-3.5" />}
+            <span>
+              共 {uniqueCount} 个互通
+              {isExpresswayGrouping ? ` · ${linkCount} 条线路关联` : ""}
+            </span>
+          </div>
+          <Button size="sm" onClick={() => setIsCreating(true)}>
+            <Plus data-icon="inline-start" />
+            新增互通
+          </Button>
         </div>
       </div>
 
@@ -566,6 +423,20 @@ export function InterchangeTable() {
           </div>
         ) : null}
       </div>
+
+      <InterchangeEditDialog
+        open={!!editing}
+        interchange={editing}
+        onOpenChange={(open) => {
+          if (!open) setEditing(null);
+        }}
+        onSaved={() => refreshInterchangeCaches()}
+      />
+      <InterchangeCreateDialog
+        open={isCreating}
+        onOpenChange={setIsCreating}
+        onSaved={() => refreshInterchangeCaches()}
+      />
     </div>
   );
 }

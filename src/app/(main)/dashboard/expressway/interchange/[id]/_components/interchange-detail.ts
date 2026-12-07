@@ -1,3 +1,4 @@
+import { fetchInterchangeCenters } from "@/data/expressway";
 import { createClient } from "@/lib/supabase/client";
 
 export type InterchangeDetail = {
@@ -23,17 +24,26 @@ export type RelatedExpressway = {
 /** 非法 ID 直接判未找到，避免拿着乱串去查 PostgREST 报 400 */
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** 互通详情页各子页面共用：查互通主记录 */
+/** 互通详情页各子页面共用：查互通主记录，坐标从 geometry 表 type=1 中心点合并 */
 export async function fetchInterchange(id: string): Promise<InterchangeDetail | null> {
   const { data, error } = await createClient()
     .from("expressway_interchange")
-    .select("id, node_name, node_code, inter_type, district, lat, lng, crs")
+    .select("id, node_name, node_code, inter_type, district")
     .eq("id", id)
     .maybeSingle();
 
   if (error) throw error;
+  if (!data) return null;
 
-  return (data ?? null) as InterchangeDetail | null;
+  const centers = await fetchInterchangeCenters();
+  const center = centers[id];
+
+  return {
+    ...(data as Omit<InterchangeDetail, "lat" | "lng" | "crs">),
+    lat: center?.lat ?? null,
+    lng: center?.lng ?? null,
+    crs: center ? "GCJ02" : null,
+  };
 }
 
 /** 互通详情页各子页面共用：查行政区名称 */

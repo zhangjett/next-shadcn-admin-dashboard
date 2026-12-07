@@ -13,7 +13,7 @@ export type ExpresswayOption = {
   district: string[] | null;
 };
 
-/** 行政区划下拉选项（市级） */
+/** 行政区划下拉选项（市级 / 区县级） */
 export type DistrictOption = {
   code: string;
   full_name: string | null;
@@ -92,6 +92,8 @@ export type SectionRow = {
   start_node_kind: ExpresswayNodeKind | null;
   end_node_id: string | null;
   end_node_kind: ExpresswayNodeKind | null;
+  /** road_geometry 是否已有有效折线（坐标点 ≥ 2） */
+  has_geometry: boolean;
 };
 
 export type SectionUpdateInput = {
@@ -112,6 +114,27 @@ export type SectionCreateInput = {
   sectionType: string;
   entranceRampStatus: number;
   exitRampStatus: number;
+};
+
+/** 互通 ↔ 高速关联输入：一条关联 = 高速 + 桩号 + 关联方式（hub=枢纽 / ramp=匝道） */
+export type InterchangeLinkInput = {
+  expresswayId: string;
+  stakeKm: number | null;
+  linkRole: string | null;
+};
+
+/** 新建互通输入：基础信息 + 任意多条高速关联（坐标不在表单维护，编辑时保留原值） */
+export type InterchangeCreateInput = {
+  nodeName: string;
+  /** 留空时由数据层自动生成 IC-xxxxxxxx */
+  nodeCode: string | null;
+  interType: string | null;
+  district: string | null;
+  links: InterchangeLinkInput[];
+};
+
+export type InterchangeUpdateInput = InterchangeCreateInput & {
+  id: string;
 };
 
 /** 收费站列表行：一个收费站关联多条高速时会拆成多行（按高速分组展示） */

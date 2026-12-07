@@ -15,6 +15,7 @@ import { Spinner } from "@/components/ui/spinner";
 import {
   createTollStation,
   fetchJiangsuCityOptions,
+  fetchJiangsuDistrictOptions,
   fetchJiangsuExpresswayOptions,
   updateTollStation,
 } from "@/data/expressway";
@@ -51,7 +52,12 @@ export function TollStationFormBody(props: TollStationFormModeProps & TollStatio
   const [chargeMode, setChargeMode] = React.useState(station?.charge_mode ?? "closed");
   const [openStatus, setOpenStatus] = React.useState(String(station?.open_status ?? 1));
   const [operator, setOperator] = React.useState(station?.operator ?? "");
-  const [district, setDistrict] = React.useState(station?.district ?? "");
+  // 区县联动：district 存完整区县码，selectedCity 存所属市（区县码前4位+00）
+  const districtInit = station?.district?.trim() ?? "";
+  const [district, setDistrict] = React.useState(districtInit);
+  const [selectedCity, setSelectedCity] = React.useState(
+    districtInit.length >= 4 ? `${districtInit.slice(0, 4)}00` : "",
+  );
   const [stakeKmText, setStakeKmText] = React.useState(
     station?.stake_km === null || !station ? "" : String(station.stake_km),
   );
@@ -66,10 +72,15 @@ export function TollStationFormBody(props: TollStationFormModeProps & TollStatio
     { revalidateOnFocus: false },
   );
 
-  // 江苏市级行政区下拉
+  // 江苏市级 + 区县级行政区下拉（两级联动）
   const { data: cityOptions = [], isLoading: isLoadingCities } = useSWR(
     "jiangsu_city_options",
     fetchJiangsuCityOptions,
+    { revalidateOnFocus: false },
+  );
+  const { data: allDistrictOptions = [], isLoading: isLoadingDistricts } = useSWR(
+    "jiangsu_district_options",
+    fetchJiangsuDistrictOptions,
     { revalidateOnFocus: false },
   );
 
@@ -78,20 +89,38 @@ export function TollStationFormBody(props: TollStationFormModeProps & TollStatio
 
   const hasExpresswayLink = isCreate ? Boolean(expresswayId) : Boolean(station?.expressway_id);
 
-  // 编辑时若原行政区代码不在市级下拉里（如区级），额外保留当前值，避免显示空白
-  const districtSelectOptions = React.useMemo(() => {
-    const options = cityOptions.map((item) => ({
-      value: item.code,
-      label: item.full_name ?? item.name ?? item.code,
-    }));
-    const current = district.trim();
+  // 市级下拉选项
+  const citySelectOptions = React.useMemo(
+    () =>
+      cityOptions.map((item) => ({
+        value: item.code,
+        label: item.full_name ?? item.name ?? item.code,
+      })),
+    [cityOptions],
+  );
 
+  // 区县级下拉：按选中的市过滤（code 前4位 = 市码前4位）
+  const districtSelectOptions = React.useMemo(() => {
+    const cityPrefix = selectedCity.slice(0, 4);
+    const options = allDistrictOptions
+      .filter((item) => cityPrefix && item.code.startsWith(cityPrefix))
+      .map((item) => ({
+        value: item.code,
+        label: item.full_name ?? item.name ?? item.code,
+      }));
+    const current = district.trim();
+    // 编辑时原区县码不在字典里（如开发区 320971），额外保留当前值避免空白
     if (current && !options.some((option) => option.value === current)) {
       options.unshift({ value: current, label: `${current}（原值）` });
     }
-
     return options;
-  }, [cityOptions, district]);
+  }, [allDistrictOptions, selectedCity, district]);
+
+  // 选市时重置区县，避免留下上一市的区县码
+  function handleCityChange(cityCode: string) {
+    setSelectedCity(cityCode);
+    setDistrict("");
+  }
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -223,10 +252,30 @@ export function TollStationFormBody(props: TollStationFormModeProps & TollStatio
           </Select>
         </div>
         <div className="flex flex-col gap-1.5">
-          <Label htmlFor="toll-district">行政区（江苏市级）</Label>
-          <Select value={district} onValueChange={setDistrict} disabled={isLoadingCities || submitting}>
+          <Label htmlFor="toll-city">所属市</Label>
+          <Select value={selectedCity} onValueChange={handleCityChange} disabled={isLoadingCities || submitting}>
+            <SelectTrigger id="toll-city" className="w-full">
+              <SelectValue placeholder={isLoadingCities ? "加载中…" : "选择市"} />
+            </SelectTrigger>
+            <SelectContent className="max-h-72">
+              {citySelectOptions.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  <span className="font-mono text-xs">{option.value}</span>
+                  <span className="ml-2">{option.label}</span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="toll-district">行政区（区县）</Label>
+          <Select
+            value={district}
+            onValueChange={setDistrict}
+            disabled={!selectedCity || isLoadingDistricts || submitting}
+          >
             <SelectTrigger id="toll-district" className="w-full">
-              <SelectValue placeholder={isLoadingCities ? "加载中…" : "选择行政区"} />
+              <SelectValue placeholder={!selectedCity ? "请先选择市" : isLoadingDistricts ? "加载中…" : "选择区县"} />
             </SelectTrigger>
             <SelectContent className="max-h-72">
               {districtSelectOptions.map((option) => (

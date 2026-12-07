@@ -50,6 +50,12 @@ const DIRECTION_FILTERS: DirectionFilterOption[] = [
 
 const ALL_FILTER = "all";
 
+const GEOMETRY_FILTERS = [
+  { value: "all", label: "全部几何" },
+  { value: "已设", label: "已设几何" },
+  { value: "未设", label: "未设几何" },
+];
+
 export function SectionTable() {
   const [columnFilters, setColumnFilters] = React.useState<ColumnFiltersState>([]);
   const [expanded, setExpanded] = React.useState<ExpandedState>({});
@@ -114,6 +120,8 @@ export function SectionTable() {
   const searchValue = (table.getColumn("search")?.getFilterValue() as string | undefined) ?? "";
   const directionFilter = (table.getColumn("direction")?.getFilterValue() as string | undefined) ?? ALL_FILTER;
   const typeFilter = (table.getColumn("section_type")?.getFilterValue() as string | undefined) ?? ALL_FILTER;
+  const geometryFilter = (table.getColumn("geometry")?.getFilterValue() as string | undefined) ?? ALL_FILTER;
+  const activeGeometry = GEOMETRY_FILTERS.find((item) => item.value === geometryFilter) ?? GEOMETRY_FILTERS[0];
 
   const activeDirection = DIRECTION_FILTERS.find((item) => item.value === directionFilter) ?? DIRECTION_FILTERS[0];
 
@@ -122,12 +130,17 @@ export function SectionTable() {
   const groupCount = rows.filter((row) => row.getIsGrouped()).length;
   const expresswayCount = new Set(leafRows.map((row) => row.original.expressway_id)).size;
   const columnCount = table.getVisibleLeafColumns().length;
-  const hasFilter = Boolean(searchValue) || directionFilter !== ALL_FILTER || typeFilter !== ALL_FILTER;
+  const hasFilter =
+    Boolean(searchValue) ||
+    directionFilter !== ALL_FILTER ||
+    typeFilter !== ALL_FILTER ||
+    geometryFilter !== ALL_FILTER;
 
   function resetFilters() {
     table.getColumn("search")?.setFilterValue(undefined);
     table.getColumn("direction")?.setFilterValue(undefined);
     table.getColumn("section_type")?.setFilterValue(undefined);
+    table.getColumn("geometry")?.setFilterValue(undefined);
   }
 
   let tableBody: React.ReactNode;
@@ -270,6 +283,35 @@ export function SectionTable() {
             <DropdownMenuTrigger asChild>
               <Button
                 variant="outline"
+                className={cn(
+                  "border-dashed",
+                  geometryFilter !== ALL_FILTER && "bg-muted text-foreground border-solid",
+                )}
+              >
+                <ListFilter data-icon="inline-start" />
+                {activeGeometry.label}
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="w-36">
+              <DropdownMenuRadioGroup
+                value={geometryFilter}
+                onValueChange={(value) => {
+                  table.getColumn("geometry")?.setFilterValue(value === ALL_FILTER ? undefined : value);
+                }}
+              >
+                {GEOMETRY_FILTERS.map((item) => (
+                  <DropdownMenuRadioItem key={item.value} value={item.value}>
+                    {item.label}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
+
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="outline"
                 className={cn("border-dashed", typeFilter !== ALL_FILTER && "bg-muted text-foreground border-solid")}
               >
                 <ListFilter data-icon="inline-start" />
@@ -309,7 +351,8 @@ export function SectionTable() {
           <div className="text-muted-foreground flex items-center gap-1.5 text-sm">
             {isValidating && !isLoading && <Spinner className="size-3.5" />}
             <span>
-              共 {leafRows.length} 条路段 · {expresswayCount} 条高速
+              共 {leafRows.length} 条路段 · {expresswayCount} 条高速 · 已设几何{" "}
+              {new Set(leafRows.filter((row) => row.original.has_geometry).map((row) => row.original.id)).size} 条
             </span>
           </div>
           <Button size="sm" onClick={() => setIsCreating(true)}>

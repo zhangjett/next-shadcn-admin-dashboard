@@ -5,6 +5,9 @@ import type {
   ExpresswayNodeKind,
   ExpresswayNodeOption,
   ExpresswayOption,
+  InterchangeCreateInput,
+  InterchangeLinkInput,
+  InterchangeUpdateInput,
   JiangsuNetwork,
   NetworkSection,
   RoutePoint,
@@ -15,6 +18,48 @@ import type {
   TollStationRow,
   TollStationUpdateInput,
 } from "@/types/expressway";
+
+/** 互通中心点：从 geometry 表 type=1 读取（主表 lat/lng/crs 已删除，中心点几何为唯一来源） */
+export type InterchangeCenter = { lat: number; lng: number };
+
+/** 互通中心点 map：interchange_id -> { lat, lng }，分页拉全避免 1000 条上限 */
+export async function fetchInterchangeCenters(): Promise<Record<string, InterchangeCenter>> {
+  const supabase = createClient();
+  const centers: Record<string, InterchangeCenter> = {};
+  const pageSize = 1000;
+  let from = 0;
+  let done = false;
+
+  while (!done) {
+    const { data, error } = await supabase
+      .from("expressway_interchange_geometry")
+      .select("interchange_id, geometry")
+      .eq("type", 1)
+      .order("interchange_id", { ascending: true })
+      .range(from, from + pageSize - 1);
+
+    if (error) throw error;
+
+    const batch = (data ?? []) as {
+      interchange_id: string;
+      geometry: { coordinates?: unknown } | null;
+    }[];
+
+    for (const row of batch) {
+      const coordinates = row.geometry?.coordinates;
+      if (!Array.isArray(coordinates) || coordinates.length < 2) continue;
+      const [lng, lat] = coordinates as [unknown, unknown];
+      if (typeof lng === "number" && typeof lat === "number") {
+        centers[row.interchange_id] = { lat, lng };
+      }
+    }
+
+    done = batch.length < pageSize;
+    from += pageSize;
+  }
+
+  return centers;
+}
 
 /** 只返回该互通关联的高速，供新建匝道几何时选择线路 */
 export async function fetchInterchangeExpresswayOptions(interchangeId: string): Promise<ExpresswayOption[]> {
@@ -51,6 +96,130 @@ export async function createInterchangeGeometry({
   if (error) throw error;
 }
 
+/** 互通编码与现库格式保持一致：IC- + 8 位十六进制 */
+function generateInterchangeCode(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(4));
+  const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `IC-${hex}`;
+}
+
+/** 互通本体写库字段（不含 geom 与坐标，geom 为生成列；坐标不在表单维护，编辑时不覆盖原值） */
+function interchangeBaseColumns({ nodeName, nodeCode, interType, district }: Omit<InterchangeCreateInput, "links">) {
+  return {
+    node_name: nodeName,
+    node_code: nodeCode?.trim() || generateInterchangeCode(),
+    inter_type: interType?.trim() || null,
+    district: district?.trim() || null,
+  };
+}
+
+/** 新建互通：先写本体，再批量写高速关联，关联失败时回滚本体 */
+export async function createInterchange({ links, ...base }: InterchangeCreateInput): Promise<void> {
+  const supabase = createClient();
+
+  const { data: created, error } = await supabase
+    .from("expressway_interchange")
+    .insert(interchangeBaseColumns(base))
+    .select("id")
+    .single();
+
+  if (error) throw error;
+
+  const id = (created as { id: string }).id;
+
+  if (links.length === 0) return;
+
+  const linkError = await insertInterchangeLinks(supabase, id, links);
+
+  if (linkError) {
+    await supabase.from("expressway_interchange").delete().eq("id", id);
+    throw linkError;
+  }
+}
+
+async function insertInterchangeLinks(
+  supabase: ReturnType<typeof createClient>,
+  interchangeId: string,
+  links: InterchangeLinkInput[],
+): Promise<Error | null> {
+  const { error } = await supabase.from("expressway_interchange_road").insert(
+    links.map((link) => ({
+      interchange_id: interchangeId,
+      expressway_id: link.expresswayId,
+      stake_km: link.stakeKm,
+      link_role: link.linkRole,
+    })),
+  );
+
+  return error;
+}
+
+/**
+ * 编辑互通：PATCH 本体 + 关联 diff 同步。
+ * 关联按 expressway_id 对比：仍在且值没变 → 跳过；新增 → INSERT；移除 → DELETE；桩号/方式变了 → PATCH。
+ * RLS 拦截时更新 0 行，需要显式报错。
+ */
+export async function updateInterchange({ id, links, ...base }: InterchangeUpdateInput): Promise<void> {
+  const supabase = createClient();
+
+  const { data, error } = await supabase
+    .from("expressway_interchange")
+    .update(interchangeBaseColumns(base))
+    .eq("id", id)
+    .select("id")
+    .maybeSingle();
+
+  if (error) throw error;
+  if (!data) throw new Error("互通不存在或没有编辑权限");
+
+  const { data: current, error: fetchError } = await supabase
+    .from("expressway_interchange_road")
+    .select("expressway_id, stake_km, link_role")
+    .eq("interchange_id", id);
+
+  if (fetchError) throw fetchError;
+
+  const currentRows = (current ?? []) as { expressway_id: string; stake_km: number | null; link_role: string | null }[];
+  const nextByExpressway = new Map(links.map((link) => [link.expresswayId, link]));
+  const nextIds = new Set(nextByExpressway.keys());
+
+  // 移除的关联
+  const removedIds = currentRows.filter((row) => !nextIds.has(row.expressway_id)).map((row) => row.expressway_id);
+
+  if (removedIds.length > 0) {
+    const { error: deleteError } = await supabase
+      .from("expressway_interchange_road")
+      .delete()
+      .eq("interchange_id", id)
+      .in("expressway_id", removedIds);
+
+    if (deleteError) throw deleteError;
+  }
+
+  for (const row of currentRows) {
+    const next = nextByExpressway.get(row.expressway_id);
+
+    if (!next) continue;
+
+    if (next.stakeKm === row.stake_km && next.linkRole === row.link_role) continue;
+
+    const { error: patchError } = await supabase
+      .from("expressway_interchange_road")
+      .update({ stake_km: next.stakeKm, link_role: next.linkRole })
+      .eq("interchange_id", id)
+      .eq("expressway_id", row.expressway_id);
+
+    if (patchError) throw patchError;
+  }
+
+  // 新增的关联
+  const added = links.filter((link) => !currentRows.some((row) => row.expressway_id === link.expresswayId));
+
+  if (added.length > 0) {
+    const insertError = await insertInterchangeLinks(supabase, id, added);
+    if (insertError) throw insertError;
+  }
+}
 /** 江苏省级行政区划代码，高速的 district 数组里含它即视为江苏高速 */
 const JIANGSU_CODE = "320000";
 /** 互通 district 为单个行政区代码，32 开头即江苏 */
@@ -81,7 +250,13 @@ type SectionListQueryRow = {
   start_interchange_id: string | null;
   end_station_id: string | null;
   end_interchange_id: string | null;
+  road_geometry: { coordinates?: unknown[] } | null;
 };
+
+/** road_geometry 有值且至少有 2 个坐标点才算有几何 */
+function hasSectionGeometry(row: SectionListQueryRow): boolean {
+  return Array.isArray(row.road_geometry?.coordinates) && (row.road_geometry?.coordinates?.length ?? 0) >= 2;
+}
 
 function chunkItems<T>(items: T[], size: number): T[][] {
   const result: T[][] = [];
@@ -151,19 +326,29 @@ async function fetchSectionsInBatches<Row>(ids: string[], columns: string): Prom
  * 路段几何存在 road_geometry（GeoJSON LineString），坐标顺序 [lng, lat]。
  */
 export async function fetchJiangsuNetwork(): Promise<JiangsuNetwork> {
-  const [interchangeResult, links] = await Promise.all([
+  const [interchangeResult, links, centers] = await Promise.all([
     createClient()
       .from("expressway_interchange")
-      .select("id, node_name, inter_type, lat, lng")
-      .like("district", `${JIANGSU_PREFIX}%`)
-      .not("lat", "is", null)
-      .not("lng", "is", null),
+      .select("id, node_name, inter_type")
+      .like("district", `${JIANGSU_PREFIX}%`),
     fetchJiangsuExpresswayLinks(),
+    fetchInterchangeCenters(),
   ]);
 
   if (interchangeResult.error) throw interchangeResult.error;
 
-  const interchanges = (interchangeResult.data ?? []) as JiangsuNetwork["interchanges"];
+  const interchanges: JiangsuNetwork["interchanges"] = (
+    (interchangeResult.data ?? []) as {
+      id: string;
+      node_name: string | null;
+      inter_type: string | null;
+    }[]
+  )
+    .map((row) => {
+      const center = centers[row.id];
+      return center ? { ...row, lat: center.lat, lng: center.lng } : null;
+    })
+    .filter((row): row is JiangsuNetwork["interchanges"][number] => row !== null);
   const { meta, expresswayIdsBySection } = links;
 
   if (expresswayIdsBySection.size === 0) return { interchanges, sections: [] };
@@ -205,7 +390,7 @@ export async function fetchJiangsuSectionRows(): Promise<SectionRow[]> {
 
   const rows = await fetchSectionsInBatches<SectionListQueryRow>(
     [...expresswayIdsBySection.keys()],
-    "id, start_location, end_location, direction, section_type, entrance_ramp_status, exit_ramp_status, start_station_id, start_interchange_id, end_station_id, end_interchange_id",
+    "id, start_location, end_location, direction, section_type, entrance_ramp_status, exit_ramp_status, start_station_id, start_interchange_id, end_station_id, end_interchange_id, road_geometry",
   );
 
   const result: SectionRow[] = [];
@@ -231,6 +416,7 @@ export async function fetchJiangsuSectionRows(): Promise<SectionRow[]> {
         start_node_kind: resolveNodeKind(row.start_interchange_id, row.start_station_id),
         end_node_id: row.end_interchange_id ?? row.end_station_id,
         end_node_kind: resolveNodeKind(row.end_interchange_id, row.end_station_id),
+        has_geometry: hasSectionGeometry(row),
         expressway_id: expresswayId,
         expressway_number: expressway?.number ?? null,
         expressway_name: expressway?.name ?? null,
@@ -263,7 +449,7 @@ export async function fetchSectionRow(id: string): Promise<SectionRow | null> {
   const { data, error } = await supabase
     .from("expressway_section")
     .select(
-      "id, start_location, end_location, direction, section_type, entrance_ramp_status, exit_ramp_status, start_station_id, start_interchange_id, end_station_id, end_interchange_id",
+      "id, start_location, end_location, direction, section_type, entrance_ramp_status, exit_ramp_status, start_station_id, start_interchange_id, end_station_id, end_interchange_id, road_geometry",
     )
     .eq("id", id)
     .maybeSingle();
@@ -307,6 +493,7 @@ export async function fetchSectionRow(id: string): Promise<SectionRow | null> {
     start_node_kind: resolveNodeKind(row.start_interchange_id, row.start_station_id),
     end_node_id: row.end_interchange_id ?? row.end_station_id,
     end_node_kind: resolveNodeKind(row.end_interchange_id, row.end_station_id),
+    has_geometry: hasSectionGeometry(row),
   };
 }
 
@@ -338,6 +525,46 @@ export async function updateSection({
       exit_ramp_status: exitRampStatus,
     })
     .eq("id", id)
+    .select("id")
+    .maybeSingle();
+
+  if (error) throw error;
+  if (!data) throw new Error("路段不存在或没有编辑权限");
+}
+
+/** 路段几何页用的单条路段信息，road_geometry 坐标为 [lng, lat] */
+export type SectionGeometryRow = {
+  id: string;
+  expressway_number: string | null;
+  start_location: string | null;
+  end_location: string | null;
+  direction: string | null;
+  road_geometry: { type?: string; coordinates?: RoutePoint[] } | null;
+};
+
+export async function fetchSectionGeometry(sectionId: string): Promise<SectionGeometryRow | null> {
+  const { data, error } = await createClient()
+    .from("expressway_section")
+    .select("id, expressway_number, start_location, end_location, direction, road_geometry")
+    .eq("id", sectionId)
+    .maybeSingle();
+
+  if (error) throw error;
+  return (data ?? null) as SectionGeometryRow | null;
+}
+
+/** 覆盖路段几何：route 为 [lng, lat] 数组；结构与现有数据一致（jsonb LineString，标 EPSG:4326） */
+export async function updateSectionGeometry(sectionId: string, route: RoutePoint[]): Promise<void> {
+  const geometry = {
+    type: "LineString",
+    crs: { type: "name", properties: { name: "EPSG:4326" } },
+    coordinates: route,
+  };
+
+  const { data, error } = await createClient()
+    .from("expressway_section")
+    .update({ road_geometry: geometry })
+    .eq("id", sectionId)
     .select("id")
     .maybeSingle();
 
@@ -529,24 +756,49 @@ type TollStationPoint = {
   lat: number | null;
 };
 
+type TollStationGeomRow = {
+  toll_station_id: string;
+  type: number;
+  geometry: { coordinates?: [number, number] } | null;
+};
+
+/** 分页拉全收费站几何。PostgREST 默认只返回 1000 条，中心点已超 4000，必须翻页否则大量站被误判为无几何 */
+async function fetchAllTollStationGeometries(types: number[]): Promise<TollStationGeomRow[]> {
+  const supabase = createClient();
+  const rows: TollStationGeomRow[] = [];
+  let from = 0;
+  let done = false;
+
+  while (!done) {
+    const { data, error } = await supabase
+      .from("expressway_toll_station_geometry")
+      .select("toll_station_id, type, geometry")
+      .in("type", types)
+      .order("id", { ascending: true })
+      .range(from, from + TOLL_STATION_FETCH_PAGE_SIZE - 1);
+
+    if (error) throw error;
+    const batch = (data ?? []) as TollStationGeomRow[];
+    rows.push(...batch);
+    done = batch.length < TOLL_STATION_FETCH_PAGE_SIZE;
+    from += TOLL_STATION_FETCH_PAGE_SIZE;
+  }
+
+  return rows;
+}
+
 /** 江苏收费站列表：按高速分组展开成扁平行，一个收费站关联多条高速时拆成多行 */
 export async function fetchJiangsuTollStationRows(): Promise<TollStationRow[]> {
   const supabase = createClient();
 
-  // 1. 江苏高速元数据 + 收费站几何（type=1 取坐标；type 2/3 只取存在性），互不依赖，并发拉取
-  const [
-    { data: expressways, error: expresswayError },
-    { data: geometries, error: geometryError },
-    { data: lineGeometries, error: lineGeometryError },
-  ] = await Promise.all([
+  // 1. 江苏高速元数据 + 收费站几何（几何分页拉全），三者互不依赖，并发拉取
+  const [{ data: expressways, error: expresswayError }, geometries, lineGeometries] = await Promise.all([
     supabase.from("expressway").select("id, number, name").contains("district", [JIANGSU_CODE]),
-    supabase.from("expressway_toll_station_geometry").select("toll_station_id, geometry").eq("type", 1),
-    supabase.from("expressway_toll_station_geometry").select("toll_station_id, type").in("type", [2, 3]),
+    fetchAllTollStationGeometries([1]),
+    fetchAllTollStationGeometries([2, 3]),
   ]);
 
   if (expresswayError) throw expresswayError;
-  if (geometryError) throw geometryError;
-  if (lineGeometryError) throw lineGeometryError;
 
   // 线段几何（2=下行广场段 / 3=上行广场段）是否已设置
   const lineTypesByStation = new Map<string, Set<number>>();
@@ -714,6 +966,20 @@ export async function fetchJiangsuCityOptions(): Promise<DistrictOption[]> {
     .select("code, full_name, name")
     .like("code", "32%")
     .eq("level", "city")
+    .order("code", { ascending: true });
+
+  if (error) throw error;
+
+  return (data ?? []) as DistrictOption[];
+}
+
+/** 江苏区县级行政区划下拉选项，供收费站按市联动选择 */
+export async function fetchJiangsuDistrictOptions(): Promise<DistrictOption[]> {
+  const { data, error } = await createClient()
+    .from("district")
+    .select("code, full_name, name")
+    .like("code", "32%")
+    .eq("level", "district")
     .order("code", { ascending: true });
 
   if (error) throw error;

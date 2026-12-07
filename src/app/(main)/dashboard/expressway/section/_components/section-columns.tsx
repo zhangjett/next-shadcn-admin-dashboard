@@ -1,8 +1,19 @@
 "use client";
 
+import { useRouter } from "next/navigation";
+
 import type { ColumnDef } from "@tanstack/react-table";
 import { cn } from "cn";
-import { ArrowDown, ArrowUp, Copy, MoreHorizontal, PencilLine } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  CircleDashed,
+  Copy,
+  MoreHorizontal,
+  PencilLine,
+  Waypoints,
+} from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,7 +38,7 @@ function DirectionBadge({ direction }: { direction: string | null }) {
     return (
       <Badge
         variant="outline"
-        className="border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300 rounded-sm font-medium"
+        className="rounded-sm border-sky-200 bg-sky-50 font-medium text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
       >
         <ArrowUp data-icon="inline-start" className="size-3" />
         上行
@@ -39,7 +50,7 @@ function DirectionBadge({ direction }: { direction: string | null }) {
     return (
       <Badge
         variant="outline"
-        className="border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300 rounded-sm font-medium"
+        className="rounded-sm border-amber-200 bg-amber-50 font-medium text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
       >
         <ArrowDown data-icon="inline-start" className="size-3" />
         下行
@@ -57,6 +68,18 @@ function RampStatus({ value }: { value: number | null }) {
     <span className={cn("text-sm", value === 1 ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground")}>
       {STATUS_TEXT[value] ?? String(value)}
     </span>
+  );
+}
+
+/** 跳转路段几何编辑页；hooks 只能在组件里用，所以单独拆出来 */
+function GeometryMenuItem({ sectionId }: { sectionId: string }) {
+  const router = useRouter();
+
+  return (
+    <DropdownMenuItem onSelect={() => router.push(`/dashboard/expressway/section/${sectionId}/geometry`)}>
+      <Waypoints />
+      编辑几何
+    </DropdownMenuItem>
   );
 }
 
@@ -112,6 +135,26 @@ export function createSectionColumns({
       cell: ({ row }) => <DirectionBadge direction={row.original.direction} />,
     },
     {
+      id: "geometry",
+      accessorFn: (row) => (row.has_geometry ? "已设" : "未设"),
+      header: "几何",
+      filterFn: "equalsString",
+      enableGrouping: false,
+      enableSorting: false,
+      cell: ({ row }) =>
+        row.original.has_geometry ? (
+          <Badge className="gap-1 rounded-sm border border-emerald-500/20 bg-emerald-500/10 font-medium text-emerald-700 dark:text-emerald-300">
+            <CheckCircle2 className="size-3" />
+            已设
+          </Badge>
+        ) : (
+          <Badge variant="outline" className="text-muted-foreground gap-1 rounded-sm font-normal">
+            <CircleDashed className="size-3" />
+            未设
+          </Badge>
+        ),
+    },
+    {
       accessorKey: "section_type",
       header: "类型",
       filterFn: "equalsString",
@@ -158,6 +201,7 @@ export function createSectionColumns({
                   <PencilLine />
                   编辑路段
                 </DropdownMenuItem>
+                <GeometryMenuItem sectionId={section.id} />
                 <DropdownMenuSeparator />
                 <DropdownMenuItem onSelect={() => void copyToClipboard(route, "已复制起终点")}>
                   <Copy />
