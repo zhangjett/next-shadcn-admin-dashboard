@@ -54,6 +54,7 @@ type GeometryRow = {
   id: string;
   interchange_id: string;
   route_code: string | null;
+  type: number;
   geometry: Geometry | null;
 };
 
@@ -69,16 +70,24 @@ type GeometrySummary = {
   end: Position;
 };
 
+/**
+ * 匝道几何页只展示 type=2 的匝道折线（LineString）。
+ * type=1 是互通中心点（Point，coordinates 为一维 [lng,lat]），不属于折线，混入会让表格/预览按二维解构而报错。
+ */
 async function fetchGeometries(interchangeId: string): Promise<GeometryRow[]> {
   const { data, error } = await createClient()
     .from("expressway_interchange_geometry")
-    .select("id, interchange_id, route_code, geometry")
+    .select("id, interchange_id, route_code, type, geometry")
     .eq("interchange_id", interchangeId)
+    .eq("type", 2)
     .order("route_code", { ascending: true, nullsFirst: false });
 
   if (error) throw error;
 
-  return (data ?? []) as GeometryRow[];
+  return ((data ?? []) as GeometryRow[]).filter((row) => {
+    const geometry = row.geometry;
+    return geometry?.type === "LineString" && Array.isArray(geometry.coordinates[0]);
+  });
 }
 
 /**
@@ -185,7 +194,9 @@ function GeometryMap({ rows, selectedId }: { rows: GeometryRow[]; selectedId: st
 }
 
 function summarize(geometry: Geometry | null): GeometrySummary | null {
-  const coordinates = geometry?.coordinates ?? [];
+  const raw = geometry?.coordinates ?? [];
+  // 只接受 LineString 的二维坐标；Point 的一维 [lng,lat] 或脏数据直接返回 null
+  const coordinates = raw.filter((point): point is Position => Array.isArray(point) && point.length >= 2);
   const first = coordinates[0];
   const last = coordinates[coordinates.length - 1];
 
