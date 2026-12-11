@@ -4,7 +4,7 @@ import Link from "next/link";
 
 import type { ColumnDef } from "@tanstack/react-table";
 import { cn } from "cn";
-import { Copy, MoreHorizontal, PencilLine, Waypoints } from "lucide-react";
+import { Copy, Crosshair, MoreHorizontal, PencilLine, Waypoints } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,6 +18,7 @@ import {
 import { copyToClipboard } from "@/lib/clipboard";
 import type { DataTableFeatures } from "@/lib/data-table-features";
 
+import { interchangeCenterLabel } from "./interchange-data";
 import type { InterchangeRow } from "./interchange-table";
 import { InterTypeBadge } from "./interchange-type-badge";
 
@@ -96,6 +97,29 @@ export function createInterchangeColumns(
         const code = row.original.district;
 
         return <span className="text-sm">{code ? (districtNames[code] ?? code) : "—"}</span>;
+      },
+    },
+    {
+      id: "center",
+      header: "中心点",
+      enableGrouping: false,
+      enableSorting: false,
+      cell: ({ row }) => {
+        const label = interchangeCenterLabel(row.original);
+
+        return label ? (
+          <Badge
+            variant="outline"
+            className="gap-1 rounded-sm border-sky-500/20 bg-sky-500/10 font-mono text-[11px] text-sky-700 dark:text-sky-300"
+          >
+            <Crosshair className="size-3" />
+            {label}
+          </Badge>
+        ) : (
+          <Badge variant="outline" className="text-muted-foreground rounded-sm text-[11px] font-normal">
+            未设
+          </Badge>
+        );
       },
     },
     {

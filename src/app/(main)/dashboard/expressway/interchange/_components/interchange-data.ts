@@ -28,6 +28,18 @@ export type Interchange = {
   crs: string | null;
 };
 
+/** 中心点来自 geometry 表 type=1（已合并进 lat/lng），两个数都在即视为已设 */
+export function hasInterchangeCenter(row: Pick<Interchange, "lat" | "lng">): boolean {
+  return typeof row.lat === "number" && typeof row.lng === "number";
+}
+
+/** 列表徽标用的中心点坐标文本（GCJ02），未设返回 null */
+export function interchangeCenterLabel(row: Pick<Interchange, "lat" | "lng">): string | null {
+  const { lat, lng } = row;
+  if (typeof lat !== "number" || typeof lng !== "number") return null;
+  return `${lng.toFixed(5)}, ${lat.toFixed(5)}`;
+}
+
 /** 表格行：按高速分组时一个互通会拆成多条 */
 export type InterchangeRow = Interchange & {
   rowKey: string;

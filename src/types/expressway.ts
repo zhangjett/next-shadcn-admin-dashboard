@@ -13,6 +13,32 @@ export type ExpresswayOption = {
   district: string[] | null;
 };
 
+/** 收费站下拉选项，供新建匝道几何时作为起点/终点 */
+export type TollStationOption = {
+  id: string;
+  /** 完整名称，如「江苏淮安南收费站」 */
+  name: string | null;
+  /** 简称，如「淮安南」 */
+  short_name: string | null;
+};
+
+/** 收费站二级筛选的第一级：按互通关联的高速分组 */
+export type TollStationGroup = {
+  expressway_id: string;
+  /** 高速编号，如 G25 */
+  expressway_number: string | null;
+  /** 高速名称，如「长深高速」 */
+  expressway_name: string | null;
+  /** 该高速上的江苏收费站 */
+  stations: TollStationOption[];
+};
+
+/** 收费站端点方向：入口 / 出口 */
+export type TollDirection = "IN" | "OUT";
+
+/** 新建匝道几何的端点类型 */
+export type GeometryEndpointKind = "expressway" | "toll_station";
+
 /** 行政区划下拉选项（市级 / 区县级） */
 export type DistrictOption = {
   code: string;
@@ -45,6 +71,8 @@ export type NetworkInterchange = {
   inter_type: string | null;
   lat: number;
   lng: number;
+  /** 匝道折线（expressway_interchange_geometry type=2 LineString），每条为 [lng, lat][] */
+  ramps: RoutePoint[][];
 };
 
 export type NetworkSection = {

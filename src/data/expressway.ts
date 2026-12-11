@@ -15,6 +15,7 @@ import type {
   SectionRow,
   SectionUpdateInput,
   TollStationCreateInput,
+  TollStationGroup,
   TollStationRow,
   TollStationUpdateInput,
 } from "@/types/expressway";
@@ -61,6 +62,139 @@ export async function fetchInterchangeCenters(): Promise<Record<string, Intercha
   return centers;
 }
 
+/** 江苏行政区划码前缀（收费站 district 是 6 位行政区码） */
+const JIANGSU_DISTRICT_PREFIX = "32";
+
+/**
+ * 互通关联高速上的江苏收费站，按高速分组，供新建匝道几何时二级筛选起终点。
+ * 第一级是互通关联的高速，第二级是该高速上的江苏收费站。
+ * 只按 district 前缀筛江苏，不按桩号过滤——桩号数据不全，按距离筛会漏站。
+ */
+export async function fetchInterchangeTollStationGroups(interchangeId: string): Promise<TollStationGroup[]> {
+  const supabase = createClient();
+
+  const { data: links, error: linkError } = await supabase
+    .from("expressway_interchange_road")
+    .select("expressway_id")
+    .eq("interchange_id", interchangeId);
+
+  if (linkError) throw linkError;
+
+  const expresswayIds = [...new Set((links ?? []).map((row) => row.expressway_id).filter(Boolean))] as string[];
+  if (expresswayIds.length === 0) return [];
+
+  const [expresswayResult, roadResult] = await Promise.all([
+    supabase.from("expressway").select("id, number, name").in("id", expresswayIds),
+    supabase
+      .from("expressway_toll_station_road")
+      .select("station_id, expressway_id")
+      .in("expressway_id", expresswayIds),
+  ]);
+
+  if (expresswayResult.error) throw expresswayResult.error;
+  if (roadResult.error) throw roadResult.error;
+
+  const roadRows = (roadResult.data ?? []) as { station_id: string; expressway_id: string }[];
+  const stationIds = [...new Set(roadRows.map((row) => row.station_id).filter(Boolean))] as string[];
+  if (stationIds.length === 0) return [];
+
+  const { data: stations, error: stationError } = await supabase
+    .from("expressway_toll_station")
+    .select("id, name, short_name")
+    .in("id", stationIds)
+    .like("district", `${JIANGSU_DISTRICT_PREFIX}%`);
+
+  if (stationError) throw stationError;
+
+  const stationById = new Map((stations ?? []).map((row) => [row.id, row]));
+
+  const groups = new Map<string, TollStationGroup>();
+  for (const row of (expresswayResult.data ?? []) as {
+    id: string;
+    number: string | null;
+    name: string | null;
+  }[]) {
+    groups.set(row.id, {
+      expressway_id: row.id,
+      expressway_number: row.number,
+      expressway_name: row.name,
+      stations: [],
+    });
+  }
+
+  // 同一收费站可能挂多条高速，各自归入对应分组（互不重复）
+  const added = new Map<string, Set<string>>();
+  for (const row of roadRows) {
+    const station = stationById.get(row.station_id);
+    const group = groups.get(row.expressway_id);
+    if (!station || !group) continue;
+
+    const seen = added.get(row.expressway_id) ?? new Set<string>();
+    if (seen.has(row.station_id)) continue;
+    seen.add(row.station_id);
+    added.set(row.expressway_id, seen);
+
+    group.stations.push({ id: station.id, name: station.name, short_name: station.short_name });
+  }
+
+  return [...groups.values()]
+    .filter((group) => group.stations.length > 0)
+    .map((group) => ({
+      ...group,
+      stations: group.stations.sort((a, b) =>
+        (a.short_name ?? a.name ?? "").localeCompare(b.short_name ?? b.name ?? ""),
+      ),
+    }))
+    .sort((a, b) => (a.expressway_number ?? "").localeCompare(b.expressway_number ?? ""));
+}
+
+/**
+ * 互通匝道折线：geometry 表 type=2 的 LineString，按 interchange_id 归组。
+ * type=1 是中心点 Point，不能当折线渲染；这里只收坐标点 ≥ 2 的 LineString。
+ * 分页拉全避免 1000 条上限。
+ */
+export async function fetchInterchangeRamps(): Promise<Record<string, RoutePoint[][]>> {
+  const supabase = createClient();
+  const ramps: Record<string, RoutePoint[][]> = {};
+  const pageSize = 1000;
+  let from = 0;
+  let done = false;
+
+  while (!done) {
+    const { data, error } = await supabase
+      .from("expressway_interchange_geometry")
+      .select("interchange_id, geometry")
+      .eq("type", 2)
+      .order("interchange_id", { ascending: true })
+      .range(from, from + pageSize - 1);
+
+    if (error) throw error;
+
+    const batch = (data ?? []) as {
+      interchange_id: string;
+      geometry: { type?: string; coordinates?: unknown } | null;
+    }[];
+
+    for (const row of batch) {
+      const geometry = row.geometry;
+      if (geometry?.type !== "LineString" || !Array.isArray(geometry.coordinates)) continue;
+      const points = geometry.coordinates.filter((point): point is RoutePoint => {
+        if (!Array.isArray(point) || point.length < 2) return false;
+        return typeof point[0] === "number" && typeof point[1] === "number";
+      });
+      if (points.length < 2) continue;
+      const list = ramps[row.interchange_id] ?? [];
+      list.push(points);
+      ramps[row.interchange_id] = list;
+    }
+
+    done = batch.length < pageSize;
+    from += pageSize;
+  }
+
+  return ramps;
+}
+
 /** 只返回该互通关联的高速，供新建匝道几何时选择线路 */
 export async function fetchInterchangeExpresswayOptions(interchangeId: string): Promise<ExpresswayOption[]> {
   const { data, error } = await createClient()
@@ -94,6 +228,24 @@ export async function createInterchangeGeometry({
   });
 
   if (error) throw error;
+}
+
+/**
+ * 删除一条互通几何（type=1 中心点或 type=2 匝道折线）。
+ * 用 return=representation 校验实际删除行数：RLS 拦截时 PostgREST 返回空数组且不报错，
+ * 不校验会「看起来成功、实际没删」。
+ */
+export async function deleteInterchangeGeometry(id: string): Promise<void> {
+  const { data, error } = await createClient()
+    .from("expressway_interchange_geometry")
+    .delete()
+    .eq("id", id)
+    .select("id");
+
+  if (error) throw error;
+  if (!data || data.length === 0) {
+    throw new Error("删除失败：没有权限或记录已被删除，请刷新后重试");
+  }
 }
 
 /** 互通编码与现库格式保持一致：IC- + 8 位十六进制 */
@@ -326,13 +478,14 @@ async function fetchSectionsInBatches<Row>(ids: string[], columns: string): Prom
  * 路段几何存在 road_geometry（GeoJSON LineString），坐标顺序 [lng, lat]。
  */
 export async function fetchJiangsuNetwork(): Promise<JiangsuNetwork> {
-  const [interchangeResult, links, centers] = await Promise.all([
+  const [interchangeResult, links, centers, ramps] = await Promise.all([
     createClient()
       .from("expressway_interchange")
       .select("id, node_name, inter_type")
       .like("district", `${JIANGSU_PREFIX}%`),
     fetchJiangsuExpresswayLinks(),
     fetchInterchangeCenters(),
+    fetchInterchangeRamps(),
   ]);
 
   if (interchangeResult.error) throw interchangeResult.error;
@@ -346,7 +499,7 @@ export async function fetchJiangsuNetwork(): Promise<JiangsuNetwork> {
   )
     .map((row) => {
       const center = centers[row.id];
-      return center ? { ...row, lat: center.lat, lng: center.lng } : null;
+      return center ? { ...row, lat: center.lat, lng: center.lng, ramps: ramps[row.id] ?? [] } : null;
     })
     .filter((row): row is JiangsuNetwork["interchanges"][number] => row !== null);
   const { meta, expresswayIdsBySection } = links;
@@ -540,17 +693,94 @@ export type SectionGeometryRow = {
   end_location: string | null;
   direction: string | null;
   road_geometry: { type?: string; coordinates?: RoutePoint[] } | null;
+  /** 起终点节点（收费站/互通）的中心点，无几何时用于把地图定位到路段范围 */
+  start_center: RoutePoint | null;
+  end_center: RoutePoint | null;
 };
+
+type SectionGeometryQueryRow = Omit<SectionGeometryRow, "start_center" | "end_center"> & {
+  start_station_id: string | null;
+  start_interchange_id: string | null;
+  end_station_id: string | null;
+  end_interchange_id: string | null;
+};
+
+/** GeoJSON Point 的 coordinates 为 [lng, lat]；非 Point/脏数据返回 null */
+function pointFromGeometry(geometry: unknown): RoutePoint | null {
+  const coordinates = (geometry as { coordinates?: unknown } | null)?.coordinates;
+  if (!Array.isArray(coordinates) || coordinates.length < 2) return null;
+  const [lng, lat] = coordinates as [unknown, unknown];
+  return typeof lng === "number" && typeof lat === "number" ? [lng, lat] : null;
+}
+
+/** 按节点 id 批量取收费站 / 互通几何表 type=1 的中心点 */
+async function fetchNodeCenters(interchangeIds: string[], stationIds: string[]): Promise<Map<string, RoutePoint>> {
+  const supabase = createClient();
+  const centers = new Map<string, RoutePoint>();
+
+  if (interchangeIds.length > 0) {
+    const { data, error } = await supabase
+      .from("expressway_interchange_geometry")
+      .select("interchange_id, geometry")
+      .eq("type", 1)
+      .in("interchange_id", interchangeIds);
+
+    if (error) throw error;
+
+    for (const row of (data ?? []) as { interchange_id: string; geometry: unknown }[]) {
+      const point = pointFromGeometry(row.geometry);
+      if (point) centers.set(row.interchange_id, point);
+    }
+  }
+
+  if (stationIds.length > 0) {
+    const { data, error } = await supabase
+      .from("expressway_toll_station_geometry")
+      .select("toll_station_id, geometry")
+      .eq("type", 1)
+      .in("toll_station_id", stationIds);
+
+    if (error) throw error;
+
+    for (const row of (data ?? []) as { toll_station_id: string; geometry: unknown }[]) {
+      const point = pointFromGeometry(row.geometry);
+      if (point) centers.set(row.toll_station_id, point);
+    }
+  }
+
+  return centers;
+}
 
 export async function fetchSectionGeometry(sectionId: string): Promise<SectionGeometryRow | null> {
   const { data, error } = await createClient()
     .from("expressway_section")
-    .select("id, expressway_number, start_location, end_location, direction, road_geometry")
+    .select(
+      "id, expressway_number, start_location, end_location, direction, road_geometry, start_station_id, start_interchange_id, end_station_id, end_interchange_id",
+    )
     .eq("id", sectionId)
     .maybeSingle();
 
   if (error) throw error;
-  return (data ?? null) as SectionGeometryRow | null;
+  if (!data) return null;
+
+  const row = data as SectionGeometryQueryRow;
+  const centers = await fetchNodeCenters(
+    [row.start_interchange_id, row.end_interchange_id].filter((id): id is string => Boolean(id)),
+    [row.start_station_id, row.end_station_id].filter((id): id is string => Boolean(id)),
+  );
+  const startNodeId = row.start_interchange_id ?? row.start_station_id;
+  const endNodeId = row.end_interchange_id ?? row.end_station_id;
+
+  return {
+    id: row.id,
+    expressway_number: row.expressway_number,
+    start_location: row.start_location,
+    end_location: row.end_location,
+    direction: row.direction,
+    road_geometry: row.road_geometry,
+    start_center: startNodeId ? (centers.get(startNodeId) ?? null) : null,
+    end_center: endNodeId ? (centers.get(endNodeId) ?? null) : null,
+  };
 }
 
 /** 覆盖路段几何：route 为 [lng, lat] 数组；结构与现有数据一致（jsonb LineString，标 EPSG:4326） */

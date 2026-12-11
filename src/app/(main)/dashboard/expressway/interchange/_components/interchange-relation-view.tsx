@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   CircleDashed,
   CornerDownRight,
+  Crosshair,
   ExternalLink,
   MapPin,
   PencilLine,
@@ -42,8 +43,10 @@ import {
   fetchInterchangeLinks,
   fetchInterchanges,
   GEOMETRY_KEY,
+  hasInterchangeCenter,
   INTERCHANGES_KEY,
   type Interchange,
+  interchangeCenterLabel,
   LINKS_KEY,
   refreshInterchangeCaches,
 } from "./interchange-data";
@@ -82,6 +85,8 @@ function RelationCard({
     [links],
   );
 
+  const centerLabel = interchangeCenterLabel(interchange);
+
   return (
     <article className="border-border/70 bg-background hover:border-primary/40 flex flex-col rounded-xl border p-4 transition-colors">
       <div className="flex items-start justify-between gap-2">
@@ -99,6 +104,12 @@ function RelationCard({
               <MapPin className="size-3" />
               {districtName}
             </span>
+            {centerLabel ? (
+              <span className="inline-flex items-center gap-1" title="GCJ02 中心点">
+                <Crosshair className="size-3" />
+                {centerLabel}
+              </span>
+            ) : null}
           </div>
         </div>
         <div className="flex shrink-0 flex-col items-end gap-1.5">
@@ -114,17 +125,30 @@ function RelationCard({
               <PencilLine />
             </Button>
           </div>
-          {geometryCount > 0 ? (
-            <Badge className="gap-1 rounded-sm border border-emerald-500/20 bg-emerald-500/10 font-medium text-emerald-700 dark:text-emerald-300">
-              <CheckCircle2 className="size-3" />
-              几何 {geometryCount} 条
-            </Badge>
-          ) : (
-            <Badge variant="outline" className="text-muted-foreground gap-1 rounded-sm border font-normal">
-              <CircleDashed className="size-3" />
-              几何未设
-            </Badge>
-          )}
+          <div className="flex flex-wrap items-center justify-end gap-1">
+            {centerLabel ? (
+              <Badge className="gap-1 rounded-sm border border-sky-500/20 bg-sky-500/10 font-medium text-sky-700 dark:text-sky-300">
+                <Crosshair className="size-3" />
+                中心点已设
+              </Badge>
+            ) : (
+              <Badge variant="outline" className="text-muted-foreground gap-1 rounded-sm border font-normal">
+                <CircleDashed className="size-3" />
+                中心点未设
+              </Badge>
+            )}
+            {geometryCount > 0 ? (
+              <Badge className="gap-1 rounded-sm border border-emerald-500/20 bg-emerald-500/10 font-medium text-emerald-700 dark:text-emerald-300">
+                <CheckCircle2 className="size-3" />
+                几何 {geometryCount} 条
+              </Badge>
+            ) : (
+              <Badge variant="outline" className="text-muted-foreground gap-1 rounded-sm border font-normal">
+                <CircleDashed className="size-3" />
+                几何未设
+              </Badge>
+            )}
+          </div>
         </div>
       </div>
 
@@ -180,11 +204,18 @@ const GEOMETRY_FILTERS = [
   { value: "unset", label: "未设几何" },
 ] as const;
 
+const CENTER_FILTERS = [
+  { value: "all", label: "全部中心点状态" },
+  { value: "set", label: "已设中心点" },
+  { value: "unset", label: "未设中心点" },
+] as const;
+
 export function InterchangeRelationView() {
   const [search, setSearch] = React.useState("");
   const [typeFilter, setTypeFilter] = React.useState<string>("all");
   const [expresswayFilter, setExpresswayFilter] = React.useState<string>("all");
   const [geometryFilter, setGeometryFilter] = React.useState<string>("all");
+  const [centerFilter, setCenterFilter] = React.useState<string>("all");
   const [sortMode, setSortMode] = React.useState<SortMode>("links");
   const [isCreating, setIsCreating] = React.useState(false);
   const [editing, setEditing] = React.useState<Interchange | null>(null);
@@ -238,6 +269,10 @@ export function InterchangeRelationView() {
         if (geometryFilter === "set" && count === 0) return false;
         if (geometryFilter === "unset" && count > 0) return false;
 
+        const hasCenter = hasInterchangeCenter(item);
+        if (centerFilter === "set" && !hasCenter) return false;
+        if (centerFilter === "unset" && hasCenter) return false;
+
         const itemLinks = byInterchange[item.id] ?? [];
 
         if (expresswayFilter !== "all" && !itemLinks.some((link) => link.expressway_id === expresswayFilter)) {
@@ -265,7 +300,17 @@ export function InterchangeRelationView() {
         if (countDiff !== 0) return countDiff;
         return (a.node_name ?? "").localeCompare(b.node_name ?? "", "zh-Hans-CN");
       });
-  }, [interchanges, links, geometryCounts, search, typeFilter, expresswayFilter, geometryFilter, sortMode]);
+  }, [
+    interchanges,
+    links,
+    geometryCounts,
+    search,
+    typeFilter,
+    expresswayFilter,
+    geometryFilter,
+    centerFilter,
+    sortMode,
+  ]);
 
   const totalLinks = React.useMemo(
     () => Object.values(links?.byInterchange ?? {}).reduce((sum, list) => sum + list.length, 0),
@@ -371,6 +416,26 @@ export function InterchangeRelationView() {
             <DropdownMenuTrigger asChild>
               <Button
                 variant="outline"
+                className={cn("border-dashed", centerFilter !== "all" && "bg-muted border-solid")}
+              >
+                {CENTER_FILTERS.find((item) => item.value === centerFilter)?.label ?? "全部中心点状态"}
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="w-40">
+              <DropdownMenuRadioGroup value={centerFilter} onValueChange={setCenterFilter}>
+                {CENTER_FILTERS.map((item) => (
+                  <DropdownMenuRadioItem key={item.value} value={item.value}>
+                    {item.label}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
+
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="outline"
                 className={cn("border-dashed", expresswayFilter !== "all" && "bg-muted border-solid")}
               >
                 {expresswayFilter === "all"
@@ -412,7 +477,11 @@ export function InterchangeRelationView() {
             </Badge>
           ) : null}
 
-          {(search || typeFilter !== "all" || expresswayFilter !== "all" || geometryFilter !== "all") && (
+          {(search ||
+            typeFilter !== "all" ||
+            expresswayFilter !== "all" ||
+            geometryFilter !== "all" ||
+            centerFilter !== "all") && (
             <Button
               variant="destructive"
               onClick={() => {
@@ -420,6 +489,7 @@ export function InterchangeRelationView() {
                 setTypeFilter("all");
                 setExpresswayFilter("all");
                 setGeometryFilter("all");
+                setCenterFilter("all");
               }}
             >
               <X data-icon="inline-start" />
@@ -433,7 +503,8 @@ export function InterchangeRelationView() {
             {isLoading && interchanges.length > 0 && <Spinner className="size-3.5" />}
             <span>
               {filtered.length} / {interchanges.length} 个互通 · {totalLinks} 条关联 · 已设几何{" "}
-              {interchanges.filter((item) => (geometryCounts?.[item.id] ?? 0) > 0).length} 个
+              {interchanges.filter((item) => (geometryCounts?.[item.id] ?? 0) > 0).length} 个 · 已设中心点{" "}
+              {interchanges.filter(hasInterchangeCenter).length} 个
             </span>
           </div>
           <Button size="sm" onClick={() => setIsCreating(true)}>

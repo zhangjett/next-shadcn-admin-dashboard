@@ -31,11 +31,15 @@ type Props = {
   sectionId: string;
   /** 展示用：高速编号 + 起终点 */
   label: string;
+  /** 打开时用来定位地图的坐标（[lng, lat]）：有几何传折线，无几何传起终点中心点 */
+  focusPoints?: [number, number][];
   /** 保存成功后刷新几何 */
   onSaved?: () => void;
 };
 
 const MAP_API_KEY = process.env.NEXT_PUBLIC_MAP_KEY ?? "";
+const EMPTY_POINTS: [number, number][] = [];
+const DEFAULT_CENTER = { lat: 32.06161, lng: 118.763495 };
 
 const TIP_STYLES = {
   multiLabelStyle: {
@@ -97,8 +101,16 @@ function RouteStatus({ planning, route }: { planning: boolean; route: [number, n
   return <span>尚未规划路线</span>;
 }
 
-export function SectionLineEditDialog({ open, onOpenChange, sectionId, label, onSaved }: Props) {
+export function SectionLineEditDialog({
+  open,
+  onOpenChange,
+  sectionId,
+  label,
+  focusPoints = EMPTY_POINTS,
+  onSaved,
+}: Props) {
   const mapRef = useRef<TMap.Map>(null);
+  const [mapReady, setMapReady] = useState(false);
 
   const [picking, setPicking] = useState<PickingTarget>(null);
   const pickingRef = useRef<PickingTarget>(null);
@@ -115,6 +127,41 @@ export function SectionLineEditDialog({ open, onOpenChange, sectionId, label, on
   useEffect(() => {
     pickingRef.current = picking;
   }, [picking]);
+
+  // 打开弹窗时地图直接落在路段范围：有几何按折线，无几何按起终点中心点
+  const initialCenter = useMemo(() => {
+    if (focusPoints.length === 0) return DEFAULT_CENTER;
+
+    const lat = focusPoints.reduce((sum, [, pointLat]) => sum + pointLat, 0) / focusPoints.length;
+    const lng = focusPoints.reduce((sum, [pointLng]) => sum + pointLng, 0) / focusPoints.length;
+
+    return { lat, lng };
+  }, [focusPoints]);
+
+  useEffect(() => {
+    if (!open) {
+      setMapReady(false);
+      return;
+    }
+
+    const map = mapRef.current;
+    if (!mapReady || !map || focusPoints.length === 0) return;
+
+    if (focusPoints.length === 1) {
+      const [lng, lat] = focusPoints[0];
+      map.setCenter(new TMap.LatLng(lat, lng));
+      map.setZoom(14);
+      return;
+    }
+
+    const bounds = new TMap.LatLngBounds();
+
+    for (const [lng, lat] of focusPoints) {
+      bounds.extend(new TMap.LatLng(lat, lng));
+    }
+
+    map.fitBounds(bounds, { padding: 60 });
+  }, [open, mapReady, focusPoints]);
 
   const { data: route, isLoading: planning, error: routeError } = useSWR(routeRequest, fetchDrivingRoute);
 
@@ -259,7 +306,8 @@ export function SectionLineEditDialog({ open, onOpenChange, sectionId, label, on
             <BaseMap
               ref={mapRef}
               apiKey={MAP_API_KEY}
-              options={{ center: { lat: 32.06161, lng: 118.763495 }, zoom: 12 }}
+              options={{ center: initialCenter, zoom: 12 }}
+              onMapInited={() => setMapReady(true)}
               onClick={clickHandler}
               onMousemove={mouseMove}
             >

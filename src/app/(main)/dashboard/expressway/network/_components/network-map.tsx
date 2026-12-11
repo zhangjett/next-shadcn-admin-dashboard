@@ -22,11 +22,13 @@ const MAP_API_KEY = process.env.NEXT_PUBLIC_MAP_KEY ?? "";
 /** 全省路段一次性渲染，列表只截取前 N 条避免 DOM 过大 */
 const MAX_RENDERED_ROWS = 300;
 
+// TMap GL 要求 width 为正整数、borderWidth 为非负整数（单位 px），
+// 小数会在运行时被判为无效样式并输出 console error。
 const ROUTE_STYLES = {
   route: {
     color: "#3777FF",
     width: 2,
-    borderWidth: 0.5,
+    borderWidth: 1,
     borderColor: "#FFFFFF",
     lineCap: "round" as const,
   },
@@ -35,6 +37,27 @@ const ROUTE_STYLES = {
 const SELECTED_ROUTE_STYLES = {
   selected: {
     color: "#F97316",
+    width: 5,
+    borderWidth: 1,
+    borderColor: "#FFFFFF",
+    lineCap: "round" as const,
+  },
+};
+
+/** 互通匝道：与路段主线的蓝色区分开，用青绿色细线 */
+const RAMP_STYLES = {
+  ramp: {
+    color: "#14B8A6",
+    width: 3,
+    borderWidth: 1,
+    borderColor: "#FFFFFF",
+    lineCap: "round" as const,
+  },
+};
+
+const SELECTED_RAMP_STYLES = {
+  selectedRamp: {
+    color: "#8B5CF6",
     width: 5,
     borderWidth: 1,
     borderColor: "#FFFFFF",
@@ -129,7 +152,10 @@ export function NetworkMap() {
 
     const points = [
       ...sections.flatMap((section) => section.coordinates),
-      ...interchanges.map((interchange): [number, number] => [interchange.lng, interchange.lat]),
+      ...interchanges.flatMap((interchange) => [
+        [interchange.lng, interchange.lat] as [number, number],
+        ...interchange.ramps.flat(),
+      ]),
     ];
 
     if (points.length === 0) return;
@@ -156,8 +182,19 @@ export function NetworkMap() {
     }
 
     if (selectedInterchange) {
-      map.setCenter(new TMap.LatLng(selectedInterchange.lat, selectedInterchange.lng));
-      map.setZoom(13);
+      const rampPoints = selectedInterchange.ramps.flat();
+      if (rampPoints.length > 0) {
+        // 有匝道折线时框住整条匝道，避免中心点偏离实际几何
+        const bounds = new TMap.LatLngBounds();
+        for (const [lng, lat] of rampPoints) {
+          bounds.extend(new TMap.LatLng(lat, lng));
+        }
+        bounds.extend(new TMap.LatLng(selectedInterchange.lat, selectedInterchange.lng));
+        map.fitBounds(bounds, { padding: 80 });
+      } else {
+        map.setCenter(new TMap.LatLng(selectedInterchange.lat, selectedInterchange.lng));
+        map.setZoom(13);
+      }
     }
   }, [mapReady, selectedSection, selectedInterchange]);
 
@@ -185,6 +222,32 @@ export function NetworkMap() {
           ]
         : [],
     [mapReady, selectedSection],
+  );
+
+  const rampGeometries = React.useMemo<CustomPolylineGeometry[]>(
+    () =>
+      mapReady
+        ? interchanges.flatMap((interchange) =>
+            interchange.ramps.map((ramp, index) => ({
+              id: `${interchange.id}:${index}`,
+              styleId: "ramp",
+              paths: ramp.map(([lng, lat]) => new TMap.LatLng(lat, lng)),
+            })),
+          )
+        : [],
+    [mapReady, interchanges],
+  );
+
+  const selectedRampGeometries = React.useMemo<CustomPolylineGeometry[]>(
+    () =>
+      mapReady && selectedInterchange
+        ? selectedInterchange.ramps.map((ramp, index) => ({
+            id: `${selectedInterchange.id}:${index}`,
+            styleId: "selectedRamp",
+            paths: ramp.map(([lng, lat]) => new TMap.LatLng(lat, lng)),
+          }))
+        : [],
+    [mapReady, selectedInterchange],
   );
 
   const markerGeometries = React.useMemo<CustomPointGeometry[]>(
@@ -279,7 +342,14 @@ export function NetworkMap() {
               >
                 <MapPin className="text-muted-foreground mt-0.5 size-4 shrink-0" />
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-medium">{interchange.node_name ?? "未命名互通"}</p>
+                  <div className="flex items-center gap-1.5">
+                    <p className="truncate text-sm font-medium">{interchange.node_name ?? "未命名互通"}</p>
+                    {interchange.ramps.length > 0 && (
+                      <Badge className="shrink-0 rounded-sm bg-teal-500/15 px-1 py-0 text-[10px] text-teal-700">
+                        匝道 {interchange.ramps.length}
+                      </Badge>
+                    )}
+                  </div>
                   <p className="text-muted-foreground mt-0.5 font-mono text-[11px] tabular-nums">
                     {interchange.lng.toFixed(5)}, {interchange.lat.toFixed(5)}
                   </p>
@@ -305,12 +375,18 @@ export function NetworkMap() {
             <span className="text-sm font-medium">江苏路网地图</span>
             <span className="text-muted-foreground text-xs">点击右侧列表定位</span>
           </div>
-          <span className="text-muted-foreground inline-flex items-center gap-1.5 text-xs">
-            <span className="size-2 rounded-full bg-orange-500" />
-            当前选中
+          <span className="text-muted-foreground flex items-center gap-3 text-xs">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="size-2 rounded-full bg-teal-500" />
+              匝道
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="size-2 rounded-full bg-orange-500" />
+              当前选中
+            </span>
           </span>
         </div>
-        <div className="h-[520px] xl:h-[680px]">
+        <div className="isolate h-[520px] xl:h-[680px]">
           <BaseMap
             ref={mapRef}
             apiKey={MAP_API_KEY}
@@ -320,7 +396,9 @@ export function NetworkMap() {
             }}
           >
             <MultiPolyline styles={ROUTE_STYLES} geometries={routeGeometries} />
+            <MultiPolyline styles={RAMP_STYLES} geometries={rampGeometries} />
             <MultiPolyline styles={SELECTED_ROUTE_STYLES} geometries={selectedRouteGeometries} />
+            <MultiPolyline styles={SELECTED_RAMP_STYLES} geometries={selectedRampGeometries} />
             <MultiMarker geometries={markerGeometries} />
           </BaseMap>
         </div>

@@ -3,11 +3,24 @@
 import * as React from "react";
 
 import { cn } from "cn";
-import { Copy, Maximize2, Plus } from "lucide-react";
+import { Copy, MapPin, Maximize2, Plus, Trash2 } from "lucide-react";
+import { toast } from "sonner";
 import useSWR, { mutate } from "swr";
 import { BaseMap, MultiPolyline } from "tlbs-map-react";
 import type { CustomPolylineGeometry } from "tlbs-map-react/dist/interfaces";
 
+import { AmapCanvas, type AmapPolyline, type LngLat } from "@/components/amap-canvas";
+import { MapProviderToggle } from "@/components/map-provider-toggle";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -21,11 +34,15 @@ import {
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { deleteInterchangeGeometry } from "@/data/expressway";
 import { copyToClipboard } from "@/lib/clipboard";
+import { useInterchangeMapProvider } from "@/lib/map-provider";
 import { createClient } from "@/lib/supabase/client";
 
 import { GeometryPreview } from "../../_components/geometry-preview";
+import { GEOMETRY_KEY, INTERCHANGES_KEY } from "../../_components/interchange-data";
 import { GeometryCreateDialog } from "./geometry-create-dialog";
+import { InterchangeCenterDialog } from "./interchange-center-dialog";
 import { fetchInterchange, UUID_RE } from "./interchange-detail";
 
 type Position = [number, number];
@@ -41,6 +58,9 @@ const SELECTED_POLYLINE_STYLES = {
     borderWidth: 2,
     borderColor: "#FFFFFF",
     lineCap: "round" as const,
+    // 箭头指向起终点连线的前进方向
+    showArrow: true,
+    arrowOptions: { width: 6, height: 8, space: 40, animSpeed: 0 },
   },
 };
 
@@ -90,6 +110,25 @@ async function fetchGeometries(interchangeId: string): Promise<GeometryRow[]> {
   });
 }
 
+/** 互通中心点：geometry 表 type=1 的 Point，coordinates 为一维 [lng, lat] */
+async function fetchCenter(interchangeId: string): Promise<{ id: string; point: Position } | null> {
+  const { data, error } = await createClient()
+    .from("expressway_interchange_geometry")
+    .select("id, geometry")
+    .eq("interchange_id", interchangeId)
+    .eq("type", 1)
+    .maybeSingle();
+
+  if (error) throw error;
+  if (!data) return null;
+
+  const coordinates = (data.geometry as { coordinates?: unknown } | null)?.coordinates;
+  if (!Array.isArray(coordinates) || coordinates.length < 2) return null;
+
+  const [lng, lat] = coordinates as [unknown, unknown];
+  return typeof lng === "number" && typeof lat === "number" ? { id: data.id, point: [lng, lat] } : null;
+}
+
 /**
  * 匝道几何地图：画出该互通全部折线，选中某条时高亮并缩放到该线范围。
  * 坐标按 TMap 的 lat/lng 传参，几何数据本身是 WGS84。
@@ -98,6 +137,7 @@ function GeometryMap({ rows, selectedId }: { rows: GeometryRow[]; selectedId: st
   const mapInstanceRef = React.useRef<TMap.Map | null>(null);
   // TMap 脚本异步加载，就绪后才能构造 LatLng，避免首次渲染报错
   const [mapReady, setMapReady] = React.useState(false);
+  const [provider, setProvider] = useInterchangeMapProvider();
 
   const lines = React.useMemo(
     () =>
@@ -116,6 +156,7 @@ function GeometryMap({ rows, selectedId }: { rows: GeometryRow[]; selectedId: st
 
   // 未选中时框住全部折线，选中时只框住该条折线
   React.useEffect(() => {
+    if (provider !== "tencent") return;
     const map = mapInstanceRef.current;
     const points = selectedLine ? selectedLine.coordinates : lines.flatMap((line) => line.coordinates);
     if (!mapReady || !map || points.length === 0) return;
@@ -125,7 +166,7 @@ function GeometryMap({ rows, selectedId }: { rows: GeometryRow[]; selectedId: st
       bounds.extend(new TMap.LatLng(lat, lng));
     }
     map.fitBounds(bounds, { padding: 80 });
-  }, [mapReady, lines, selectedLine]);
+  }, [mapReady, lines, selectedLine, provider]);
 
   const styles = React.useMemo<TMap.MultiPolylineStyleHash>(
     () => ({
@@ -135,6 +176,8 @@ function GeometryMap({ rows, selectedId }: { rows: GeometryRow[]; selectedId: st
         borderWidth: 1,
         borderColor: "#FFFFFF",
         lineCap: "round",
+        showArrow: true,
+        arrowOptions: { width: 6, height: 8, space: 40, animSpeed: 0 },
       },
     }),
     [],
@@ -164,30 +207,68 @@ function GeometryMap({ rows, selectedId }: { rows: GeometryRow[]; selectedId: st
     [mapReady, selectedLine],
   );
 
+  // 高德：选中的折线最后画（叠在上层），并缩放到选中线或全部折线
+  const amapPolylines = React.useMemo<AmapPolyline[]>(() => {
+    const toLine = (line: (typeof lines)[number], active: boolean): AmapPolyline => ({
+      id: line.row.id,
+      path: line.coordinates.map(([lng, lat]): LngLat => [lng, lat]),
+      color: active ? ROUTE_COLOR : "#7AA2F7",
+      width: active ? 9 : 6,
+      showArrow: true,
+    });
+
+    return [
+      ...lines.filter((line) => line.row.id !== selectedId).map((line) => toLine(line, false)),
+      ...lines.filter((line) => line.row.id === selectedId).map((line) => toLine(line, true)),
+    ];
+  }, [lines, selectedId]);
+
+  const amapFitPoints = React.useMemo<LngLat[]>(
+    () =>
+      (selectedLine ? selectedLine.coordinates : lines.flatMap((line) => line.coordinates)).map(
+        ([lng, lat]): LngLat => [lng, lat],
+      ),
+    [lines, selectedLine],
+  );
+
   return (
     <div className="border-border/70 bg-background overflow-hidden rounded-xl border">
-      <div className="flex flex-wrap items-baseline justify-between gap-2 border-b px-4 py-3">
-        <div className="flex items-baseline gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
+        <div className="flex flex-wrap items-baseline gap-2">
           <span className="text-sm font-medium">匝道几何地图</span>
           <span className="text-muted-foreground text-xs">共 {lines.length} 条折线 · 点击表格行定位</span>
         </div>
-        <span className="text-muted-foreground inline-flex items-center gap-1.5 text-xs">
-          <span className="size-2 rounded-full bg-sky-500" />
-          当前选中
-        </span>
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-muted-foreground inline-flex items-center gap-1.5 text-xs">
+            <span className="size-2 rounded-full bg-sky-500" />
+            当前选中
+          </span>
+          <MapProviderToggle value={provider} onChange={setProvider} />
+        </div>
       </div>
-      <div className="h-[420px] xl:h-[560px] 2xl:h-[640px]">
-        <BaseMap
-          ref={mapInstanceRef}
-          apiKey={MAP_API_KEY}
-          options={{ center: { lat: 32.06161, lng: 118.763495 }, zoom: 12 }}
-          onMapInited={() => {
-            setMapReady(true);
-          }}
-        >
-          <MultiPolyline styles={styles} geometries={geometries} />
-          <MultiPolyline styles={SELECTED_POLYLINE_STYLES} geometries={selectedGeometries} />
-        </BaseMap>
+      <div className="isolate h-[420px] xl:h-[560px] 2xl:h-[640px]">
+        {provider === "tencent" ? (
+          <BaseMap
+            ref={mapInstanceRef}
+            apiKey={MAP_API_KEY}
+            options={{ center: { lat: 32.06161, lng: 118.763495 }, zoom: 12 }}
+            onMapInited={() => {
+              setMapReady(true);
+            }}
+          >
+            <MultiPolyline styles={styles} geometries={geometries} />
+            <MultiPolyline styles={SELECTED_POLYLINE_STYLES} geometries={selectedGeometries} />
+          </BaseMap>
+        ) : (
+          <AmapCanvas
+            center={[118.763495, 32.06161]}
+            zoom={12}
+            polylines={amapPolylines}
+            fitPoints={amapFitPoints}
+            fitZoom={14}
+            className="h-full w-full"
+          />
+        )}
       </div>
     </div>
   );
@@ -239,6 +320,9 @@ export function InterchangeGeometry({ interchangeId }: { interchangeId: string }
   const [selected, setSelected] = React.useState<GeometryRow | null>(null);
   const [detailOpen, setDetailOpen] = React.useState(false);
   const [createOpen, setCreateOpen] = React.useState(false);
+  const [centerOpen, setCenterOpen] = React.useState(false);
+  const [deleting, setDeleting] = React.useState<GeometryRow | null>(null);
+  const [deletingPending, setDeletingPending] = React.useState(false);
 
   const validId = UUID_RE.test(interchangeId);
 
@@ -260,11 +344,53 @@ export function InterchangeGeometry({ interchangeId }: { interchangeId: string }
     { revalidateOnFocus: false },
   );
 
+  const { data: centerRow } = useSWR(
+    validId ? ["expressway_interchange_center", interchangeId] : null,
+    () => fetchCenter(interchangeId),
+    { revalidateOnFocus: false },
+  );
+
+  // 中心点是列表页、路网地图、详情页共用的数据，保存后一并刷新
+  // 列表用的是数组 key [INTERCHANGES_KEY]，必须用 filter 形式命中，字符串 mutate 不会触发
+  function refreshCenterCaches() {
+    void mutate(["expressway_interchange_center", interchangeId]);
+    void mutate(["expressway_interchange", interchangeId]);
+    void mutate((key) => Array.isArray(key) && key[0] === INTERCHANGES_KEY);
+    void mutate("jiangsu_network");
+  }
+
   const selectedSummary = selected ? summarize(selected.geometry) : null;
   const selectedCoordinates = selected?.geometry?.coordinates ?? [];
 
+  // 新建匝道几何时地图优先落在中心点；尚未设置中心点时退回详情页合并的坐标
+  let createCenter: { lat: number; lng: number } | null = null;
+  if (centerRow) {
+    createCenter = { lat: centerRow.point[1], lng: centerRow.point[0] };
+  } else if (typeof interchange?.lat === "number" && typeof interchange.lng === "number") {
+    createCenter = { lat: interchange.lat, lng: interchange.lng };
+  }
+
   function copyAll(collection: unknown) {
     void copyToClipboard(JSON.stringify(collection, null, 2), "已复制 FeatureCollection");
+  }
+
+  async function confirmDelete() {
+    if (!deleting) return;
+    setDeletingPending(true);
+    try {
+      await deleteInterchangeGeometry(deleting.id);
+      toast.success("匝道几何已删除");
+      if (selected?.id === deleting.id) setSelected(null);
+      setDeleting(null);
+      // 几何列表、路网地图、互通列表徽标都要跟着变
+      void mutate(["expressway_interchange_geometry", interchangeId]);
+      void mutate((key) => Array.isArray(key) && key[0] === GEOMETRY_KEY);
+      void mutate("jiangsu_network");
+    } catch (deleteError) {
+      toast.error(deleteError instanceof Error ? deleteError.message : "删除失败");
+    } finally {
+      setDeletingPending(false);
+    }
   }
 
   const featureCollection = {
@@ -347,19 +473,33 @@ export function InterchangeGeometry({ interchangeId }: { interchangeId: string }
             <span className="text-sm tabular-nums">{summary?.count ?? "—"}</span>
           </TableCell>
           <TableCell className="py-1.5 text-right align-middle">
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className="text-muted-foreground"
-              onClick={(event) => {
-                event.stopPropagation();
-                setSelected(row);
-                setDetailOpen(true);
-              }}
-            >
-              <Maximize2 />
-              <span className="sr-only">查看几何</span>
-            </Button>
+            <div className="flex items-center justify-end gap-1">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="text-muted-foreground"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setSelected(row);
+                  setDetailOpen(true);
+                }}
+              >
+                <Maximize2 />
+                <span className="sr-only">查看几何</span>
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="text-muted-foreground hover:text-destructive"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setDeleting(row);
+                }}
+              >
+                <Trash2 />
+                <span className="sr-only">删除几何</span>
+              </Button>
+            </div>
           </TableCell>
         </TableRow>
       );
@@ -385,7 +525,7 @@ export function InterchangeGeometry({ interchangeId }: { interchangeId: string }
             <span className="text-sm font-medium">匝道几何</span>
             <span className="text-muted-foreground text-xs">共 {rows.length} 条 · 坐标为 WGS84（EPSG:4326）</span>
           </div>
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center gap-2">
             <div className="text-muted-foreground flex items-center gap-4 text-xs">
               <span className="inline-flex items-center gap-1.5">
                 <span className="size-2 rounded-full bg-emerald-500" />
@@ -396,6 +536,19 @@ export function InterchangeGeometry({ interchangeId }: { interchangeId: string }
                 终点
               </span>
             </div>
+            <Badge
+              variant="outline"
+              className={cn(
+                "rounded-sm font-mono text-[11px]",
+                centerRow ? "border-emerald-200 bg-emerald-50 text-emerald-700" : "text-muted-foreground",
+              )}
+            >
+              {centerRow ? `中心点 ${formatPoint(centerRow.point)}` : "中心点未设置"}
+            </Badge>
+            <Button variant="outline" size="sm" onClick={() => setCenterOpen(true)}>
+              <MapPin data-icon="inline-start" />
+              设置中心点
+            </Button>
             <Button
               variant="outline"
               size="sm"
@@ -419,7 +572,7 @@ export function InterchangeGeometry({ interchangeId }: { interchangeId: string }
               <TableHead className="text-muted-foreground h-11 w-20 font-medium">预览</TableHead>
               <TableHead className="text-muted-foreground h-11 font-medium">线路编码</TableHead>
               <TableHead className="text-muted-foreground h-11 font-medium">节点数</TableHead>
-              <TableHead className="h-11 w-12" />
+              <TableHead className="h-11 w-20" />
             </TableRow>
           </TableHeader>
           <TableBody>{tableBody}</TableBody>
@@ -487,19 +640,43 @@ export function InterchangeGeometry({ interchangeId }: { interchangeId: string }
         </DialogContent>
       </Dialog>
 
+      <AlertDialog open={Boolean(deleting)} onOpenChange={(open) => !open && setDeleting(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除匝道几何？</AlertDialogTitle>
+            <AlertDialogDescription>
+              将永久删除线路编码「{deleting?.route_code ?? "未命名"}」的折线（
+              {summarize(deleting?.geometry ?? null)?.count ?? "—"} 个节点）。 此操作不可撤销。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deletingPending}>取消</AlertDialogCancel>
+            <AlertDialogAction disabled={deletingPending} onClick={() => void confirmDelete()}>
+              {deletingPending ? "删除中…" : "确认删除"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       <GeometryCreateDialog
         open={createOpen}
         onOpenChange={setCreateOpen}
         interchangeId={interchangeId}
         interchangeName={interchange?.node_name}
-        center={
-          typeof interchange?.lat === "number" && typeof interchange.lng === "number"
-            ? { lat: interchange.lat, lng: interchange.lng }
-            : null
-        }
+        center={createCenter}
         onSaved={() => {
           void mutate(["expressway_interchange_geometry", interchangeId]);
         }}
+      />
+
+      <InterchangeCenterDialog
+        open={centerOpen}
+        onOpenChange={setCenterOpen}
+        interchangeId={interchangeId}
+        interchangeName={interchange?.node_name}
+        centerId={centerRow?.id ?? null}
+        centerPoint={centerRow?.point ?? null}
+        onSaved={refreshCenterCaches}
       />
     </div>
   );

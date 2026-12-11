@@ -9,11 +9,14 @@ import { BaseMap, MultiMarker, MultiPolyline } from "tlbs-map-react";
 import type { CustomPointGeometry, CustomPolylineGeometry } from "tlbs-map-react/dist/interfaces";
 
 import { GeometryPreview } from "@/app/(main)/dashboard/expressway/interchange/_components/geometry-preview";
+import { AmapCanvas, type AmapMarker, type AmapPolyline, type LngLat } from "@/components/amap-canvas";
+import { MapProviderToggle } from "@/components/map-provider-toggle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { copyToClipboard } from "@/lib/clipboard";
+import { useMapProvider } from "@/lib/map-provider";
 import { createClient } from "@/lib/supabase/client";
 
 import { StationLineCreateDialog } from "./station-line-create-dialog";
@@ -91,10 +94,11 @@ export function TollStationGeometry({ stationId }: { stationId: string }) {
   // 中心点拾取模式：点击地图直接取坐标
   const [pickingCenter, setPickingCenter] = React.useState(false);
   // 地图事件闭包可能只绑定一次，用 ref 保证 handler 里读到最新的拾取状态
-  const pickingCenterRef = React.useRef(false);
+  const pickingCenterRef = React.useRef<boolean>(false);
   const [pendingCenter, setPendingCenter] = React.useState<Position | null>(null);
   const [savingCenter, setSavingCenter] = React.useState(false);
   const [lineDialogType, setLineDialogType] = React.useState<2 | 3 | null>(null);
+  const [provider, setProvider] = useMapProvider();
 
   const { data: station } = useSWR(
     validId ? ["expressway_toll_station", stationId] : null,
@@ -175,8 +179,39 @@ export function TollStationGeometry({ stationId }: { stationId: string }) {
     [],
   );
 
-  // 切 tab 或数据变化时缩放到对应几何
+  // ---- 高德地图使用的数据（腾讯地图那套用 TMap 类型，这里单独给高德准备） ----
+  const amapCenter = React.useMemo<LngLat>(() => [mapCenter.lng, mapCenter.lat], [mapCenter]);
+
+  const amapMarkers = React.useMemo<AmapMarker[]>(() => {
+    if (activeType !== 1) return [];
+    const point = pendingCenter ?? centerCoordinates;
+    return point ? [{ id: "center", position: [point[0], point[1]], kind: "center" }] : [];
+  }, [activeType, pendingCenter, centerCoordinates]);
+
+  const amapPolylines = React.useMemo<AmapPolyline[]>(() => {
+    if (activeType === 1 || activeLine.length < 2) return [];
+    return [
+      {
+        id: "route",
+        path: activeLine.map(([lng, lat]): LngLat => [lng, lat]),
+        color: "#3777FF",
+        width: 6,
+        showArrow: true,
+      },
+    ];
+  }, [activeType, activeLine]);
+
+  const amapFitPoints = React.useMemo<LngLat[]>(() => {
+    if (activeType === 1) {
+      const point = pendingCenter ?? centerCoordinates;
+      return point ? [[point[0], point[1]]] : [];
+    }
+    return activeLine.map(([lng, lat]): LngLat => [lng, lat]);
+  }, [activeType, activeLine, pendingCenter, centerCoordinates]);
+
+  // 切 tab 或数据变化时缩放到对应几何（仅腾讯地图；高德由 AmapCanvas 内部按 fitPoints 处理）
   React.useEffect(() => {
+    if (provider !== "tencent") return;
     const map = mapRef.current;
     if (!mapReady || !map) return;
 
@@ -192,15 +227,20 @@ export function TollStationGeometry({ stationId }: { stationId: string }) {
       bounds.extend(new TMap.LatLng(lat, lng));
     }
     map.fitBounds(bounds, { padding: 80 });
-  }, [mapReady, activeType, activeLine, pendingCenter, centerCoordinates]);
+  }, [provider, mapReady, activeType, activeLine, pendingCenter, centerCoordinates]);
 
   // 中心点拾取：点击地图取坐标（拾取状态走 ref，避免地图事件闭包读到旧值）
-  const mapClickHandler = React.useCallback((event: TMap.MapEvent) => {
+  const pickCenter = React.useCallback(([lng, lat]: LngLat) => {
     if (!pickingCenterRef.current) return;
-    const lat = Number(event.latLng.getLat().toFixed(6));
-    const lng = Number(event.latLng.getLng().toFixed(6));
-    setPendingCenter([lng, lat]);
+    setPendingCenter([Number(lng.toFixed(6)), Number(lat.toFixed(6))]);
   }, []);
+
+  const mapClickHandler = React.useCallback(
+    (event: TMap.MapEvent) => {
+      pickCenter([event.latLng.getLng(), event.latLng.getLat()]);
+    },
+    [pickCenter],
+  );
 
   async function saveCenter() {
     const point = pendingCenter ?? centerCoordinates;
@@ -266,26 +306,29 @@ export function TollStationGeometry({ stationId }: { stationId: string }) {
 
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="gap-4">
-      <TabsList className="w-fit">
-        {GEOMETRY_TYPES.map((item) => {
-          const has = rowsByType.has(item.type);
-          return (
-            <TabsTrigger key={item.type} value={String(item.type)} className="px-3">
-              {item.label}
-              <Badge
-                variant="outline"
-                className={
-                  has
-                    ? "rounded-sm border-emerald-200 bg-emerald-50 text-emerald-700"
-                    : "text-muted-foreground rounded-sm"
-                }
-              >
-                {has ? "已有" : "无"}
-              </Badge>
-            </TabsTrigger>
-          );
-        })}
-      </TabsList>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <TabsList className="w-fit">
+          {GEOMETRY_TYPES.map((item) => {
+            const has = rowsByType.has(item.type);
+            return (
+              <TabsTrigger key={item.type} value={String(item.type)} className="px-3">
+                {item.label}
+                <Badge
+                  variant="outline"
+                  className={
+                    has
+                      ? "rounded-sm border-emerald-200 bg-emerald-50 text-emerald-700"
+                      : "text-muted-foreground rounded-sm"
+                  }
+                >
+                  {has ? "已有" : "无"}
+                </Badge>
+              </TabsTrigger>
+            );
+          })}
+        </TabsList>
+        <MapProviderToggle value={provider} onChange={setProvider} />
+      </div>
 
       {/* 中心点 */}
       <TabsContent value="1" className="flex flex-col gap-4">
@@ -322,17 +365,29 @@ export function TollStationGeometry({ stationId }: { stationId: string }) {
                 </Button>
               </div>
             </div>
-            <div className="h-[420px] xl:h-[520px]">
-              <BaseMap
-                ref={mapRef}
-                apiKey={MAP_API_KEY}
-                options={{ center: mapCenter, zoom: 14 }}
-                onMapInited={() => setMapReady(true)}
-                onClick={mapClickHandler}
-              >
-                <MultiMarker styles={markerStyles} geometries={markerGeometries} />
-                <MultiPolyline styles={polylineStyles} geometries={activeType === 1 ? [] : polylineGeometries} />
-              </BaseMap>
+            <div className="isolate h-[420px] xl:h-[520px]">
+              {provider === "tencent" ? (
+                <BaseMap
+                  ref={mapRef}
+                  apiKey={MAP_API_KEY}
+                  options={{ center: mapCenter, zoom: 14 }}
+                  onMapInited={() => setMapReady(true)}
+                  onClick={mapClickHandler}
+                >
+                  <MultiMarker styles={markerStyles} geometries={markerGeometries} />
+                  <MultiPolyline styles={polylineStyles} geometries={activeType === 1 ? [] : polylineGeometries} />
+                </BaseMap>
+              ) : (
+                <AmapCanvas
+                  center={amapCenter}
+                  zoom={14}
+                  markers={amapMarkers}
+                  polylines={amapPolylines}
+                  fitPoints={amapFitPoints}
+                  onClick={pickCenter}
+                  className="h-full w-full"
+                />
+              )}
             </div>
           </div>
 
@@ -391,14 +446,24 @@ export function TollStationGeometry({ stationId }: { stationId: string }) {
                     {meta.row ? "重新采集" : "采集"}
                   </Button>
                 </div>
-                <div className="h-[420px] xl:h-[520px]">
-                  <BaseMap
-                    apiKey={MAP_API_KEY}
-                    options={{ center: mapCenter, zoom: 14 }}
-                    onMapInited={() => setMapReady(true)}
-                  >
-                    <MultiPolyline styles={polylineStyles} geometries={polylineGeometries} />
-                  </BaseMap>
+                <div className="isolate h-[420px] xl:h-[520px]">
+                  {provider === "tencent" ? (
+                    <BaseMap
+                      apiKey={MAP_API_KEY}
+                      options={{ center: mapCenter, zoom: 14 }}
+                      onMapInited={() => setMapReady(true)}
+                    >
+                      <MultiPolyline styles={polylineStyles} geometries={polylineGeometries} />
+                    </BaseMap>
+                  ) : (
+                    <AmapCanvas
+                      center={amapCenter}
+                      zoom={14}
+                      polylines={amapPolylines}
+                      fitPoints={amapFitPoints}
+                      className="h-full w-full"
+                    />
+                  )}
                 </div>
               </div>
 

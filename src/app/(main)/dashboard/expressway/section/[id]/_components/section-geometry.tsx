@@ -32,9 +32,6 @@ const MARKER_STYLES = {
     anchor: { x: 16, y: 32 },
     src: "https://mapapi.qq.com/web/lbs/javascriptGL/demo/img/start.png",
   },
-};
-
-const _END_MARKER_STYLES = {
   end: {
     width: 25,
     height: 35,
@@ -71,36 +68,74 @@ export function SectionGeometry({ sectionId }: { sectionId: string }) {
   const coordinates = section?.road_geometry?.coordinates ?? [];
   const hasGeometry = coordinates.length >= 2;
 
-  // 现有折线 + 起终点标记；地图脚本加载完成（TMap 全局可用）后才开始构建
-  const { polylineGeometries, markerGeometries } = useMemo(() => {
-    if (!mapReady || !hasGeometry) return { polylineGeometries: [], markerGeometries: [] };
+  // 无几何时退回起终点节点（收费站/互通）的中心点，用来定位路段大致范围
+  const endpointPoints = useMemo<[number, number][]>(() => {
+    const points: [number, number][] = [];
+    if (section?.start_center) points.push(section.start_center);
+    if (section?.end_center) points.push(section.end_center);
+    return points;
+  }, [section]);
 
-    const paths = coordinates.map(([lng, lat]) => new TMap.LatLng(lat, lng));
+  const mapCenter = useMemo(() => {
+    if (hasGeometry) return { lat: coordinates[0][1], lng: coordinates[0][0] };
+    if (endpointPoints.length > 0) {
+      const lat = endpointPoints.reduce((sum, point) => sum + point[1], 0) / endpointPoints.length;
+      const lng = endpointPoints.reduce((sum, point) => sum + point[0], 0) / endpointPoints.length;
+      return { lat, lng };
+    }
+    return { lat: 32.06161, lng: 118.763495 };
+  }, [hasGeometry, coordinates, endpointPoints]);
+
+  // 编辑弹窗打开时同样定位到路段范围：有几何用折线，无几何用起终点中心点
+  const focusPoints = useMemo<[number, number][]>(
+    () => (hasGeometry ? coordinates : endpointPoints),
+    [hasGeometry, coordinates, endpointPoints],
+  );
+
+  // 有几何：折线 + 线首尾标记；无几何：只显示起终点节点标记。地图脚本就绪后才构建
+  const { polylineGeometries, markerGeometries } = useMemo(() => {
+    if (!mapReady) return { polylineGeometries: [], markerGeometries: [] };
+
+    if (hasGeometry) {
+      const paths = coordinates.map(([lng, lat]) => new TMap.LatLng(lat, lng));
+
+      return {
+        polylineGeometries: [{ styleId: "route", paths } satisfies CustomPolylineGeometry],
+        markerGeometries: [
+          { styleId: "start", position: { lat: paths[0].lat, lng: paths[0].lng } } satisfies CustomPointGeometry,
+          {
+            styleId: "end",
+            position: { lat: paths[paths.length - 1].lat, lng: paths[paths.length - 1].lng },
+          } satisfies CustomPointGeometry,
+        ],
+      };
+    }
 
     return {
-      polylineGeometries: [{ styleId: "route", paths } satisfies CustomPolylineGeometry],
-      markerGeometries: [
-        { styleId: "start", position: { lat: paths[0].lat, lng: paths[0].lng } } satisfies CustomPointGeometry,
-        {
-          styleId: "end",
-          position: { lat: paths[paths.length - 1].lat, lng: paths[paths.length - 1].lng },
-        } satisfies CustomPointGeometry,
-      ],
+      polylineGeometries: [],
+      markerGeometries: endpointPoints.map(
+        ([lng, lat], index): CustomPointGeometry => ({
+          styleId: index === 0 ? "start" : "end",
+          position: { lat, lng },
+        }),
+      ),
     };
-  }, [mapReady, hasGeometry, coordinates]);
+  }, [mapReady, hasGeometry, coordinates, endpointPoints]);
 
+  // 有几何时框住折线；无几何时框住起终点节点，让地图视图包含整条路段的大致范围
   useEffect(() => {
     const map = mapRef.current;
-    if (!mapReady || !map || !hasGeometry) return;
+    const points = hasGeometry ? coordinates : endpointPoints;
+    if (!mapReady || !map || points.length === 0) return;
 
     const bounds = new TMap.LatLngBounds();
 
-    for (const [lng, lat] of coordinates) {
+    for (const [lng, lat] of points) {
       bounds.extend(new TMap.LatLng(lat, lng));
     }
 
-    map.fitBounds(bounds, { padding: 60 });
-  }, [mapReady, hasGeometry, coordinates]);
+    map.fitBounds(bounds, { padding: hasGeometry ? 60 : 80 });
+  }, [mapReady, hasGeometry, coordinates, endpointPoints]);
 
   const onSaved = useCallback(() => {
     void mutate();
@@ -160,17 +195,13 @@ export function SectionGeometry({ sectionId }: { sectionId: string }) {
         <p className="text-destructive text-sm">加载失败：{error instanceof Error ? error.message : "未知错误"}</p>
       ) : null}
 
-      <div className="relative h-[520px] overflow-hidden rounded-lg border">
+      {/* isolate：把 TMap 自带的比例尺/版权条（z-index 1000）关在容器内，避免弹窗打开时穿透盖住弹窗 */}
+      <div className="relative isolate h-[520px] overflow-hidden rounded-lg border">
         {section ? (
           <BaseMap
             ref={mapRef}
             apiKey={MAP_API_KEY}
-            options={{
-              center: hasGeometry
-                ? { lat: coordinates[0][1], lng: coordinates[0][0] }
-                : { lat: 32.06161, lng: 118.763495 },
-              zoom: 11,
-            }}
+            options={{ center: mapCenter, zoom: 11 }}
             onMapInited={() => setMapReady(true)}
           >
             <MultiMarker styles={MARKER_STYLES} geometries={markerGeometries} />
@@ -188,9 +219,11 @@ export function SectionGeometry({ sectionId }: { sectionId: string }) {
           </div>
         )}
 
-        {!isLoading && section && !hasGeometry ? (
-          <div className="bg-background/90 absolute top-2 left-2 z-[1000] rounded-md border px-3 py-1.5 text-xs shadow-sm">
-            该路段还没有几何，点右上角「采集几何」用路线规划生成
+        {!isLoading && section && !hasGeometry && !editOpen ? (
+          <div className="bg-background/90 absolute top-2 left-2 z-20 rounded-md border px-3 py-1.5 text-xs shadow-sm">
+            {endpointPoints.length > 0
+              ? "该路段还没有几何，地图已按起终点节点定位；点右上角「采集几何」用路线规划生成"
+              : "该路段还没有几何，且起终点节点缺少中心点；点右上角「采集几何」用路线规划生成"}
           </div>
         ) : null}
       </div>
@@ -200,6 +233,7 @@ export function SectionGeometry({ sectionId }: { sectionId: string }) {
         onOpenChange={setEditOpen}
         sectionId={sectionId}
         label={label}
+        focusPoints={focusPoints}
         onSaved={onSaved}
       />
     </div>
