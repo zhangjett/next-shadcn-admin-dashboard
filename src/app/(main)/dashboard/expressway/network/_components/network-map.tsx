@@ -8,11 +8,14 @@ import useSWR from "swr";
 import { BaseMap, MultiMarker, MultiPolyline } from "tlbs-map-react";
 import type { CustomPointGeometry, CustomPolylineGeometry } from "tlbs-map-react/dist/interfaces";
 
+import { AmapCanvas, type AmapMarker, type AmapPolyline, type LngLat } from "@/components/amap-canvas";
+import { MapProviderToggle } from "@/components/map-provider-toggle";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { fetchJiangsuNetwork } from "@/data/expressway";
+import { useNetworkMapProvider } from "@/lib/map-provider";
 import type { NetworkInterchange, NetworkSection } from "@/types/expressway";
 
 import { InterTypeBadge } from "../../interchange/_components/interchange-type-badge";
@@ -125,6 +128,7 @@ export function NetworkMap() {
   const [keyword, setKeyword] = React.useState("");
   const [mapReady, setMapReady] = React.useState(false);
   const mapRef = React.useRef<TMap.Map | null>(null);
+  const [provider, setProvider] = useNetworkMapProvider();
 
   const normalizedKeyword = keyword.trim().toLowerCase();
 
@@ -145,8 +149,9 @@ export function NetworkMap() {
   const selectedInterchange =
     selection?.kind === "interchange" ? interchanges.find((item) => item.id === selection.id) : undefined;
 
-  // 未选中时把视野框到全省
+  // 未选中时把视野框到全省（高德由 AmapCanvas 的 fitPoints 处理，这里只管腾讯）
   React.useEffect(() => {
+    if (provider !== "tencent") return;
     const map = mapRef.current;
     if (!mapReady || !map || selection) return;
 
@@ -165,10 +170,11 @@ export function NetworkMap() {
       bounds.extend(new TMap.LatLng(lat, lng));
     }
     map.fitBounds(bounds, { padding: 40 });
-  }, [mapReady, sections, interchanges, selection]);
+  }, [mapReady, sections, interchanges, selection, provider]);
 
   // 选中路段框住整条线，选中互通则放大到该点
   React.useEffect(() => {
+    if (provider !== "tencent") return;
     const map = mapRef.current;
     if (!mapReady || !map) return;
 
@@ -196,7 +202,7 @@ export function NetworkMap() {
         map.setZoom(13);
       }
     }
-  }, [mapReady, selectedSection, selectedInterchange]);
+  }, [mapReady, selectedSection, selectedInterchange, provider]);
 
   const routeGeometries = React.useMemo<CustomPolylineGeometry[]>(
     () =>
@@ -260,6 +266,119 @@ export function NetworkMap() {
         : [],
     [mapReady, interchanges],
   );
+
+  // ---- 高德地图数据：颜色/线宽与腾讯四层折线保持一致 ----
+  const amapCenter: LngLat = [119.5, 33.0];
+
+  const amapPolylines = React.useMemo<AmapPolyline[]>(() => {
+    const lines: AmapPolyline[] = sections.map((section) => ({
+      id: section.id,
+      path: section.coordinates.map(([lng, lat]): LngLat => [lng, lat]),
+      color: "#3777FF",
+      width: 4,
+      // 全省主线点密集，不画箭头，保持和腾讯底图一致
+      showArrow: false,
+    }));
+
+    for (const interchange of interchanges) {
+      interchange.ramps.forEach((ramp, index) => {
+        lines.push({
+          id: `${interchange.id}:${index}`,
+          path: ramp.map(([lng, lat]): LngLat => [lng, lat]),
+          color: "#14B8A6",
+          width: 4,
+          showArrow: false,
+        });
+      });
+    }
+
+    if (selectedSection) {
+      lines.push({
+        id: `selected:${selectedSection.id}`,
+        path: selectedSection.coordinates.map(([lng, lat]): LngLat => [lng, lat]),
+        color: "#F97316",
+        width: 6,
+        showArrow: false,
+      });
+    }
+
+    if (selectedInterchange) {
+      selectedInterchange.ramps.forEach((ramp, index) => {
+        lines.push({
+          id: `selected:${selectedInterchange.id}:${index}`,
+          path: ramp.map(([lng, lat]): LngLat => [lng, lat]),
+          color: "#8B5CF6",
+          width: 6,
+          showArrow: false,
+        });
+      });
+    }
+
+    return lines;
+  }, [sections, interchanges, selectedSection, selectedInterchange]);
+
+  const amapMarkers = React.useMemo<AmapMarker[]>(
+    () =>
+      interchanges.map((interchange) => ({
+        id: interchange.id,
+        position: [interchange.lng, interchange.lat] as LngLat,
+        kind: "center",
+      })),
+    [interchanges],
+  );
+
+  // 未选中框全省；选中路段框整条线；选中互通框匝道，无匝道则单点放大
+  const amapFitPoints = React.useMemo<LngLat[]>(() => {
+    let points: [number, number][];
+    if (selectedSection) {
+      points = selectedSection.coordinates;
+    } else if (selectedInterchange) {
+      points = [
+        ...selectedInterchange.ramps.flat(),
+        [selectedInterchange.lng, selectedInterchange.lat] as [number, number],
+      ];
+    } else {
+      points = [
+        ...sections.flatMap((section) => section.coordinates),
+        ...interchanges.flatMap((interchange) => [
+          [interchange.lng, interchange.lat] as [number, number],
+          ...interchange.ramps.flat(),
+        ]),
+      ];
+    }
+    return points.map(([lng, lat]): LngLat => [lng, lat]);
+  }, [sections, interchanges, selectedSection, selectedInterchange]);
+
+  let mapNode: React.ReactNode;
+  if (provider === "tencent") {
+    mapNode = (
+      <BaseMap
+        ref={mapRef}
+        apiKey={MAP_API_KEY}
+        options={{ center: { lat: 33.0, lng: 119.5 }, zoom: 7 }}
+        onMapInited={() => {
+          setMapReady(true);
+        }}
+      >
+        <MultiPolyline styles={ROUTE_STYLES} geometries={routeGeometries} />
+        <MultiPolyline styles={RAMP_STYLES} geometries={rampGeometries} />
+        <MultiPolyline styles={SELECTED_ROUTE_STYLES} geometries={selectedRouteGeometries} />
+        <MultiPolyline styles={SELECTED_RAMP_STYLES} geometries={selectedRampGeometries} />
+        <MultiMarker geometries={markerGeometries} />
+      </BaseMap>
+    );
+  } else {
+    mapNode = (
+      <AmapCanvas
+        center={amapCenter}
+        zoom={7}
+        markers={amapMarkers}
+        polylines={amapPolylines}
+        fitPoints={amapFitPoints}
+        fitZoom={13}
+      />
+    );
+  }
 
   let body: React.ReactNode;
 
@@ -370,38 +489,26 @@ export function NetworkMap() {
   return (
     <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
       <div className="border-border/70 bg-background overflow-hidden rounded-xl border">
-        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
           <div className="flex items-baseline gap-2">
             <span className="text-sm font-medium">江苏路网地图</span>
             <span className="text-muted-foreground text-xs">点击右侧列表定位</span>
           </div>
-          <span className="text-muted-foreground flex items-center gap-3 text-xs">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="size-2 rounded-full bg-teal-500" />
-              匝道
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="text-muted-foreground flex items-center gap-3 text-xs">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-full bg-teal-500" />
+                匝道
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-full bg-orange-500" />
+                当前选中
+              </span>
             </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="size-2 rounded-full bg-orange-500" />
-              当前选中
-            </span>
-          </span>
+            <MapProviderToggle value={provider} onChange={setProvider} />
+          </div>
         </div>
-        <div className="isolate h-[520px] xl:h-[680px]">
-          <BaseMap
-            ref={mapRef}
-            apiKey={MAP_API_KEY}
-            options={{ center: { lat: 33.0, lng: 119.5 }, zoom: 7 }}
-            onMapInited={() => {
-              setMapReady(true);
-            }}
-          >
-            <MultiPolyline styles={ROUTE_STYLES} geometries={routeGeometries} />
-            <MultiPolyline styles={RAMP_STYLES} geometries={rampGeometries} />
-            <MultiPolyline styles={SELECTED_ROUTE_STYLES} geometries={selectedRouteGeometries} />
-            <MultiPolyline styles={SELECTED_RAMP_STYLES} geometries={selectedRampGeometries} />
-            <MultiMarker geometries={markerGeometries} />
-          </BaseMap>
-        </div>
+        <div className="isolate h-[520px] xl:h-[680px]">{mapNode}</div>
       </div>
 
       <div className="border-border/70 bg-background flex max-h-[520px] flex-col overflow-hidden rounded-xl border xl:max-h-[680px]">

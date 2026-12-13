@@ -10,6 +10,8 @@ import useSWR from "swr";
 import { BaseMap, MultiLabel, MultiMarker, MultiPolyline } from "tlbs-map-react";
 import type { CustomLabelGeometry, CustomPointGeometry, CustomPolylineGeometry } from "tlbs-map-react/dist/interfaces";
 
+import { AmapCanvas, type AmapMarker, type AmapPolyline, type LngLat } from "@/components/amap-canvas";
+import { MapProviderToggle } from "@/components/map-provider-toggle";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -21,9 +23,27 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { updateSectionGeometry } from "@/data/expressway";
+import { fetchAmapDrivingRoute } from "@/lib/amap-driving";
+import { type MapProvider, useSectionMapProvider } from "@/lib/map-provider";
 import { fetchDrivingRoute } from "@/lib/tmap-driving";
 
 type PickingTarget = "origin" | "destination" | null;
+type RouteRequest = { provider: MapProvider; origin: string; destination: string };
+
+/** "lat,lng" 字符串转 [lng, lat] */
+function parsePoint(value: string | null): LngLat | null {
+  if (!value) return null;
+  const [latStr, lngStr] = value.split(",");
+  const lat = Number(latStr);
+  const lng = Number(lngStr);
+  return Number.isFinite(lat) && Number.isFinite(lng) ? [lng, lat] : null;
+}
+
+async function fetchRoute(request: RouteRequest): Promise<[number, number][]> {
+  return request.provider === "amap"
+    ? fetchAmapDrivingRoute(request.origin, request.destination)
+    : fetchDrivingRoute(`/api/map/driving?origin=${request.origin}&destination=${request.destination}`);
+}
 
 type Props = {
   open: boolean;
@@ -111,6 +131,7 @@ export function SectionLineEditDialog({
 }: Props) {
   const mapRef = useRef<TMap.Map>(null);
   const [mapReady, setMapReady] = useState(false);
+  const [provider, setProvider] = useSectionMapProvider();
 
   const [picking, setPicking] = useState<PickingTarget>(null);
   const pickingRef = useRef<PickingTarget>(null);
@@ -121,7 +142,7 @@ export function SectionLineEditDialog({
   const [tipGeometries, setTipGeometries] = useState<CustomLabelGeometry[]>([]);
   const [polylineGeometries, setPolylineGeometries] = useState<CustomPolylineGeometry[]>([]);
   // 点选起终点后不自动规划，点「路线规划」按钮才发起请求
-  const [routeRequest, setRouteRequest] = useState<string | null>(null);
+  const [routeRequest, setRouteRequest] = useState<RouteRequest | null>(null);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -143,6 +164,7 @@ export function SectionLineEditDialog({
       setMapReady(false);
       return;
     }
+    if (provider !== "tencent") return;
 
     const map = mapRef.current;
     if (!mapReady || !map || focusPoints.length === 0) return;
@@ -161,47 +183,48 @@ export function SectionLineEditDialog({
     }
 
     map.fitBounds(bounds, { padding: 60 });
-  }, [open, mapReady, focusPoints]);
+  }, [open, mapReady, focusPoints, provider]);
 
-  const { data: route, isLoading: planning, error: routeError } = useSWR(routeRequest, fetchDrivingRoute);
+  const { data: route, isLoading: planning, error: routeError } = useSWR(routeRequest, fetchRoute);
 
   function planRoute() {
     if (!origin || !destination) {
       toast.warning("请先选取起点和终点");
       return;
     }
-    setRouteRequest(`/api/map/driving?origin=${origin}&destination=${destination}`);
+    setRouteRequest({ provider, origin, destination });
   }
 
-  // 规划结果回来后画到地图上并缩放到线路范围
+  // 规划结果回来后画到地图上并缩放到线路范围（高德由 AmapCanvas 的 fitPoints 处理）
   React.useEffect(() => {
     if (!route || route.length === 0) return;
 
-    const bounds = new TMap.LatLngBounds();
-
-    for (const [lat, lng] of route) {
-      bounds.extend(new TMap.LatLng(lat, lng));
+    if (provider === "tencent") {
+      const bounds = new TMap.LatLngBounds();
+      for (const [lat, lng] of route) {
+        bounds.extend(new TMap.LatLng(lat, lng));
+      }
+      mapRef.current?.fitBounds(bounds, { padding: 60 });
+      setPolylineGeometries([{ styleId: "polyline", paths: route.map(([lat, lng]) => new TMap.LatLng(lat, lng)) }]);
     }
 
-    mapRef.current?.fitBounds(bounds, { padding: 60 });
-    setPolylineGeometries([{ styleId: "polyline", paths: route.map(([lat, lng]) => new TMap.LatLng(lat, lng)) }]);
     setPicking(null);
     setTipGeometries([]);
-  }, [route]);
+  }, [route, provider]);
 
-  const clickHandler = useCallback((event: TMap.MapEvent) => {
-    const lat = Number(event.latLng.getLat().toFixed(6));
-    const lng = Number(event.latLng.getLng().toFixed(6));
+  const applyPick = useCallback((lng: number, lat: number) => {
+    const latR = Number(lat.toFixed(6));
+    const lngR = Number(lng.toFixed(6));
     const target = pickingRef.current;
 
     if (target === "origin") {
-      setOrigin(`${lat},${lng}`);
-      setFromGeometries([{ styleId: "start", position: { lat, lng } }]);
+      setOrigin(`${latR},${lngR}`);
+      setFromGeometries([{ styleId: "start", position: { lat: latR, lng: lngR } }]);
     }
 
     if (target === "destination") {
-      setDestination(`${lat},${lng}`);
-      setToGeometries([{ styleId: "end", position: { lat, lng } }]);
+      setDestination(`${latR},${lngR}`);
+      setToGeometries([{ styleId: "end", position: { lat: latR, lng: lngR } }]);
     }
 
     // 改动起终点后旧路线作废，需重新点「路线规划」
@@ -213,22 +236,35 @@ export function SectionLineEditDialog({
     }
   }, []);
 
-  const mouseMove = useMemo(
+  const clickHandler = useCallback(
+    (event: TMap.MapEvent) => {
+      applyPick(event.latLng.getLng(), event.latLng.getLat());
+    },
+    [applyPick],
+  );
+
+  const applyMove = useMemo(
     () =>
-      debounce((event: TMap.MapEvent) => {
-        if (pickingRef.current) {
-          const lat = event.latLng.getLat().toFixed(6);
-          const lng = event.latLng.getLng().toFixed(6);
-          setTipGeometries([
-            {
-              styleId: "multiLabelStyle",
-              position: { lat: Number(lat), lng: Number(lng) },
-              content: `${lat},${lng}`,
-            },
-          ]);
-        }
+      debounce((lng: number, lat: number) => {
+        if (!pickingRef.current) return;
+        const latStr = lat.toFixed(6);
+        const lngStr = lng.toFixed(6);
+        setTipGeometries([
+          {
+            styleId: "multiLabelStyle",
+            position: { lat: Number(latStr), lng: Number(lngStr) },
+            content: `${latStr},${lngStr}`,
+          },
+        ]);
       }, 1),
     [],
+  );
+
+  const mouseMove = useCallback(
+    (event: TMap.MapEvent) => {
+      applyMove(event.latLng.getLng(), event.latLng.getLat());
+    },
+    [applyMove],
   );
 
   function togglePick(target: Exclude<PickingTarget, null>) {
@@ -285,6 +321,64 @@ export function SectionLineEditDialog({
   const originLabel = origin ?? "点击「选取」后在地图上点选";
   const destinationLabel = destination ?? "点击「选取」后在地图上点选";
 
+  // ---- 高德地图数据 ----
+  const mapCenterLngLat: LngLat = [initialCenter.lng, initialCenter.lat];
+  const amapMarkers: AmapMarker[] = [];
+  const originPoint = parsePoint(origin);
+  const destinationPoint = parsePoint(destination);
+  if (originPoint) amapMarkers.push({ id: "origin", position: originPoint, kind: "start" });
+  if (destinationPoint) amapMarkers.push({ id: "destination", position: destinationPoint, kind: "end" });
+
+  const amapPolylines: AmapPolyline[] =
+    route && route.length > 1
+      ? [
+          {
+            id: "route",
+            path: route.map(([lat, lng]): LngLat => [lng, lat]),
+            color: "#3777FF",
+            width: 8,
+            showArrow: true,
+          },
+        ]
+      : [];
+  const amapFitPoints: LngLat[] = route && route.length > 0 ? route.map(([lat, lng]): LngLat => [lng, lat]) : [];
+  const tip = tipGeometries[0];
+  const amapTip = tip ? { text: String(tip.content ?? "") } : null;
+
+  let mapNode: React.ReactNode = null;
+  if (open && provider === "tencent") {
+    mapNode = (
+      <BaseMap
+        ref={mapRef}
+        apiKey={MAP_API_KEY}
+        options={{ center: initialCenter, zoom: 12 }}
+        onMapInited={() => setMapReady(true)}
+        onClick={clickHandler}
+        onMousemove={mouseMove}
+      >
+        <MultiLabel styles={TIP_STYLES} geometries={tipGeometries} />
+        <MultiMarker styles={MARKER_STYLES} geometries={fromGeometries} />
+        <MultiMarker styles={END_MARKER_STYLES} geometries={toGeometries} />
+        <MultiPolyline styles={POLYLINE_STYLES} geometries={polylineGeometries} />
+      </BaseMap>
+    );
+  } else if (open) {
+    mapNode = (
+      <AmapCanvas
+        center={mapCenterLngLat}
+        zoom={12}
+        markers={amapMarkers}
+        polylines={amapPolylines}
+        fitPoints={amapFitPoints}
+        fitZoom={14}
+        tip={amapTip}
+        onClick={([lng, lat]) => applyPick(lng, lat)}
+        onMousemove={([lng, lat]) => applyMove(lng, lat)}
+        className="absolute inset-0"
+      />
+    );
+  }
+
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
@@ -301,22 +395,13 @@ export function SectionLineEditDialog({
           </DialogDescription>
         </DialogHeader>
 
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-muted-foreground text-xs">底图</span>
+          <MapProviderToggle value={provider} onChange={setProvider} />
+        </div>
+
         <div className="relative h-[420px] overflow-hidden rounded-lg border">
-          {open ? (
-            <BaseMap
-              ref={mapRef}
-              apiKey={MAP_API_KEY}
-              options={{ center: initialCenter, zoom: 12 }}
-              onMapInited={() => setMapReady(true)}
-              onClick={clickHandler}
-              onMousemove={mouseMove}
-            >
-              <MultiLabel styles={TIP_STYLES} geometries={tipGeometries} />
-              <MultiMarker styles={MARKER_STYLES} geometries={fromGeometries} />
-              <MultiMarker styles={END_MARKER_STYLES} geometries={toGeometries} />
-              <MultiPolyline styles={POLYLINE_STYLES} geometries={polylineGeometries} />
-            </BaseMap>
-          ) : null}
+          {mapNode}
 
           {picking ? (
             <div className="bg-background/90 absolute top-2 left-2 z-[1000] rounded-md border px-3 py-1.5 text-xs shadow-sm">

@@ -10,10 +10,13 @@ import useSWR from "swr";
 import { BaseMap, MultiMarker, MultiPolyline } from "tlbs-map-react";
 import type { CustomPointGeometry, CustomPolylineGeometry } from "tlbs-map-react/dist/interfaces";
 
+import { AmapCanvas, type AmapMarker, type AmapPolyline, type LngLat } from "@/components/amap-canvas";
+import { MapProviderToggle } from "@/components/map-provider-toggle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { fetchSectionGeometry } from "@/data/expressway";
+import { useSectionMapProvider } from "@/lib/map-provider";
 
 import { SectionLineEditDialog } from "./section-line-edit-dialog";
 
@@ -57,6 +60,7 @@ export function SectionGeometry({ sectionId }: { sectionId: string }) {
   const [editOpen, setEditOpen] = React.useState(false);
   const [mapReady, setMapReady] = React.useState(false);
   const mapRef = React.useRef<TMap.Map>(null);
+  const [provider, setProvider] = useSectionMapProvider();
 
   const {
     data: section,
@@ -123,7 +127,9 @@ export function SectionGeometry({ sectionId }: { sectionId: string }) {
   }, [mapReady, hasGeometry, coordinates, endpointPoints]);
 
   // 有几何时框住折线；无几何时框住起终点节点，让地图视图包含整条路段的大致范围
+  // 高德由 AmapCanvas 的 fitPoints 处理，这里只管腾讯
   useEffect(() => {
+    if (provider !== "tencent") return;
     const map = mapRef.current;
     const points = hasGeometry ? coordinates : endpointPoints;
     if (!mapReady || !map || points.length === 0) return;
@@ -135,7 +141,50 @@ export function SectionGeometry({ sectionId }: { sectionId: string }) {
     }
 
     map.fitBounds(bounds, { padding: hasGeometry ? 60 : 80 });
-  }, [mapReady, hasGeometry, coordinates, endpointPoints]);
+  }, [mapReady, hasGeometry, coordinates, endpointPoints, provider]);
+
+  // ---- 高德地图数据 ----
+  const amapCenter: LngLat = [mapCenter.lng, mapCenter.lat];
+  const amapMarkers = React.useMemo<AmapMarker[]>(() => {
+    if (hasGeometry && coordinates.length >= 2) {
+      return [
+        { id: "start", position: [coordinates[0][0], coordinates[0][1]], kind: "start" },
+        {
+          id: "end",
+          position: [coordinates[coordinates.length - 1][0], coordinates[coordinates.length - 1][1]],
+          kind: "end",
+        },
+      ];
+    }
+    return endpointPoints.map(
+      ([lng, lat], index): AmapMarker => ({
+        id: index === 0 ? "start" : "end",
+        position: [lng, lat],
+        kind: index === 0 ? "start" : "end",
+      }),
+    );
+  }, [hasGeometry, coordinates, endpointPoints]);
+
+  const amapPolylines = React.useMemo<AmapPolyline[]>(
+    () =>
+      hasGeometry && coordinates.length >= 2
+        ? [
+            {
+              id: "route",
+              path: coordinates.map(([lng, lat]): LngLat => [lng, lat]),
+              color: "#3777FF",
+              width: 6,
+              showArrow: true,
+            },
+          ]
+        : [],
+    [hasGeometry, coordinates],
+  );
+
+  const amapFitPoints = React.useMemo<LngLat[]>(
+    () => (hasGeometry ? coordinates : endpointPoints).map(([lng, lat]): LngLat => [lng, lat]),
+    [hasGeometry, coordinates, endpointPoints],
+  );
 
   const onSaved = useCallback(() => {
     void mutate();
@@ -143,6 +192,44 @@ export function SectionGeometry({ sectionId }: { sectionId: string }) {
 
   const label =
     `${section?.expressway_number ?? ""} ${section?.start_location ?? ""} → ${section?.end_location ?? ""}`.trim();
+
+  let mapNode: React.ReactNode;
+  if (!section) {
+    mapNode = (
+      <div className="text-muted-foreground flex h-full items-center justify-center gap-2 text-sm">
+        {isLoading ? (
+          <>
+            <Spinner className="size-4" /> 加载中…
+          </>
+        ) : (
+          "路段不存在"
+        )}
+      </div>
+    );
+  } else if (provider === "tencent") {
+    mapNode = (
+      <BaseMap
+        ref={mapRef}
+        apiKey={MAP_API_KEY}
+        options={{ center: mapCenter, zoom: 11 }}
+        onMapInited={() => setMapReady(true)}
+      >
+        <MultiMarker styles={MARKER_STYLES} geometries={markerGeometries} />
+        <MultiPolyline styles={POLYLINE_STYLES} geometries={polylineGeometries} />
+      </BaseMap>
+    );
+  } else {
+    mapNode = (
+      <AmapCanvas
+        center={amapCenter}
+        zoom={11}
+        markers={amapMarkers}
+        polylines={amapPolylines}
+        fitPoints={amapFitPoints}
+        fitZoom={13}
+      />
+    );
+  }
 
   return (
     <div className="flex flex-col gap-4">
@@ -161,10 +248,13 @@ export function SectionGeometry({ sectionId }: { sectionId: string }) {
           <h2 className="text-lg font-medium">{label || "路段几何"}</h2>
         </div>
 
-        <Button onClick={() => setEditOpen(true)} disabled={!section}>
-          <PencilLine data-icon="inline-start" />
-          {hasGeometry ? "编辑几何" : "采集几何"}
-        </Button>
+        <div className="flex flex-wrap items-center gap-3">
+          <MapProviderToggle value={provider} onChange={setProvider} />
+          <Button onClick={() => setEditOpen(true)} disabled={!section}>
+            <PencilLine data-icon="inline-start" />
+            {hasGeometry ? "编辑几何" : "采集几何"}
+          </Button>
+        </div>
       </div>
 
       <div className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
@@ -197,27 +287,7 @@ export function SectionGeometry({ sectionId }: { sectionId: string }) {
 
       {/* isolate：把 TMap 自带的比例尺/版权条（z-index 1000）关在容器内，避免弹窗打开时穿透盖住弹窗 */}
       <div className="relative isolate h-[520px] overflow-hidden rounded-lg border">
-        {section ? (
-          <BaseMap
-            ref={mapRef}
-            apiKey={MAP_API_KEY}
-            options={{ center: mapCenter, zoom: 11 }}
-            onMapInited={() => setMapReady(true)}
-          >
-            <MultiMarker styles={MARKER_STYLES} geometries={markerGeometries} />
-            <MultiPolyline styles={POLYLINE_STYLES} geometries={polylineGeometries} />
-          </BaseMap>
-        ) : (
-          <div className="text-muted-foreground flex h-full items-center justify-center gap-2 text-sm">
-            {isLoading ? (
-              <>
-                <Spinner className="size-4" /> 加载中…
-              </>
-            ) : (
-              "路段不存在"
-            )}
-          </div>
-        )}
+        {mapNode}
 
         {!isLoading && section && !hasGeometry && !editOpen ? (
           <div className="bg-background/90 absolute top-2 left-2 z-20 rounded-md border px-3 py-1.5 text-xs shadow-sm">
